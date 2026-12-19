@@ -1,8 +1,33 @@
 import type { Collection, Db, Document, MongoClient } from "mongodb";
+import type { CustomPiiRedactor, PiiRedactionType } from "./sanitize.js";
 
 export type ShieldMode = "balanced" | "strict";
 export type EmbeddingProviderName = "voyage" | "openai" | "gemini" | "auto";
 export type RerankProviderName = "voyage" | "gemini" | "openai" | "heuristic" | "auto";
+export type TelemetryMode = "blocked_only" | "redacted" | "full";
+
+export interface TelemetryConfig {
+  /**
+   * Controls prompt persistence in `attack_events` (default: "redacted").
+   * - "blocked_only": never persists ALLOWED events; only blocked/quarantined/FP events are stored (PII-redacted).
+   * - "redacted": persists all events with PII masked; ALLOWED events auto-expire via Native TTL (default 7 days), blocked events remain in the defense knowledge base.
+   * - "full": persists both `redactedPrompt` and raw `prompt` with tiered Native TTL.
+   */
+  mode?: TelemetryMode;
+  /** Native MongoDB TTL in seconds for ALLOWED events (default: 604800 = 7 days). Pass `null` to disable auto-expiry. */
+  allowedTtlSec?: number | null;
+  /** Optional Native MongoDB TTL in seconds for BLOCKED/QUARANTINED/FALSE_POSITIVE events (default: null = retain permanently). */
+  blockedTtlSec?: number | null;
+  /** Optional Native MongoDB TTL in seconds for `prompt_cache` embeddings (default: 86400 = 24 hours). Pass `null` to disable. */
+  promptCacheTtlSec?: number | null;
+  /** Optional custom regex patterns to redact in addition to built-in email/phone/token/URI redaction. */
+  customRedactors?: CustomPiiRedactor[];
+}
+
+export interface PiiRedactionSummary {
+  count: number;
+  types: PiiRedactionType[];
+}
 
 export interface CollectionNames {
   docs: string;
@@ -11,6 +36,8 @@ export interface CollectionNames {
   policies: string;
   events: string;
   promptCache: string;
+  auditLog: string;
+  benignExceptions: string;
 }
 
 export interface IntentVerdict {
@@ -60,7 +87,7 @@ export interface VibeShieldConfig {
   embedding?: EmbeddingConfig;
   /** Intent / Rerank provider configuration (Voyage Rerank, Gemini, OpenAI, heuristic, or auto). */
   rerank?: RerankConfig;
-  /** Custom collection names (defaults to enterprise_docs, immune_memory, quarantine_patterns, guardrail_policies, attack_events, prompt_cache). */
+  /** Custom collection names (defaults to enterprise_docs, immune_memory, quarantine_patterns, guardrail_policies, attack_events, prompt_cache, antibody_audit_log, benign_exceptions). */
   collections?: Partial<CollectionNames>;
   /** Role -> allowed document tags mapping for Gate 1 RBAC pre-filtering. */
   roleMap?: Record<string, string[]>;
@@ -89,6 +116,10 @@ export interface VibeShieldConfig {
    * Set to `false` in production to fail loudly on misconfigured Atlas Search indexes.
    */
   allowFallbackScan?: boolean;
+  /** Shorthand for `telemetry.mode` ("blocked_only" | "redacted" | "full", default: "redacted"). */
+  telemetryMode?: TelemetryMode;
+  /** Privacy-first telemetry, PII redaction, and tiered Native TTL retention settings. */
+  telemetry?: TelemetryConfig;
   /** Optional warning callback for degraded paths (e.g. `$vectorSearch` errors or fallback activation). */
   onWarning?: (warning: string) => void;
 }
@@ -121,6 +152,8 @@ export interface SafeDocument {
   [key: string]: unknown;
 }
 
+export type AntibodyStatus = "active" | "invalidated";
+
 export interface ImmuneAntibody {
   _id: string;
   family: string;
@@ -128,6 +161,11 @@ export interface ImmuneAntibody {
   sample_prompt: string;
   embedding: number[];
   promoted_by: string;
+  status?: AntibodyStatus;
+  embeddingModel?: string;
+  promptHash?: string;
+  sourceEventId?: string;
+  sourceQuarantineId?: string;
   createdAt: string;
 }
 
@@ -139,6 +177,10 @@ export interface QuarantineEntry {
   label: string;
   sample_prompt: string;
   embedding: number[];
+  promptHash?: string;
+  embeddingModel?: string;
+  sourceEventId?: string;
+  sessionId?: string;
   expireAt: Date;
   createdAt: string;
 }
@@ -149,10 +191,13 @@ export interface QuarantineSummary extends Omit<QuarantineEntry, "embedding"> {
 
 export interface CachedPromptEmbedding {
   _id: string;
-  prompt: string;
+  promptHash: string;
+  /** @deprecated Omitted in v1.1+ for privacy; cache lookup uses `promptHash`. */
+  prompt?: string;
   embedding: number[];
   model: string;
   createdAt: string;
+  expireAt?: Date;
 }
 
 export interface GateStep {
@@ -174,6 +219,8 @@ export type GuardDecision =
 export interface GuardInput {
   prompt: string;
   userRole?: string;
+  /** Optional session / conversation identifier for multi-turn threat tracking and Phase 2 graph correlation. */
+  sessionId?: string;
   allowedTags?: string[];
   docsCollection?: string;
   roleField?: string;
@@ -181,6 +228,8 @@ export interface GuardInput {
   sender?: string;
   /** Optional pre-computed query embedding vector (lets RAG apps share 1 embedding call across Gate 1 & Gate 2). */
   queryVector?: number[];
+  /** Optional model identifier when supplying a pre-computed `queryVector`. */
+  embeddingModel?: string;
   /** Scan Gate 1 retrieved documents for indirect prompt injection markers (default: true). */
   scanRetrievedDocs?: boolean;
   /** Optional explicit restricted tags used to detect RBAC breach when Gate 1 is OFF. */
@@ -196,8 +245,91 @@ export interface FlaggedDocument {
   reasons: string[];
 }
 
+export type BenignExceptionPatternType = "exact_hash" | "semantic" | "regex";
+
+export interface BenignExceptionScope {
+  roles?: string[];
+  antibodyIds?: string[];
+  families?: string[];
+}
+
+export interface BenignExceptionRecord {
+  _id: string;
+  label: string;
+  patternType: BenignExceptionPatternType;
+  redactedPrompt: string;
+  promptHash?: string;
+  regexPattern?: string;
+  embedding?: number[];
+  embeddingModel?: string;
+  similarityThreshold?: number;
+  scope: BenignExceptionScope;
+  status: "active" | "revoked";
+  sourceEventId?: string;
+  sourceQuarantineId?: string;
+  sourceAntibodyId?: string;
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+  revokedAt?: string;
+}
+
+export type BenignExceptionSummary = Omit<BenignExceptionRecord, "embedding">;
+
+export interface CreateBenignExceptionInput {
+  label: string;
+  samplePrompt: string;
+  patternType?: BenignExceptionPatternType;
+  regexPattern?: string;
+  similarityThreshold?: number;
+  scope?: BenignExceptionScope;
+  sourceEventId?: string;
+  sourceQuarantineId?: string;
+  sourceAntibodyId?: string;
+  reason: string;
+  createdBy?: string;
+}
+
+export type AntibodyAuditAction =
+  | "seeded"
+  | "quarantined"
+  | "promoted"
+  | "manual_added"
+  | "dismissed"
+  | "marked_false_positive"
+  | "exception_created"
+  | "exception_revoked"
+  | "invalidated"
+  | "deleted";
+
+export interface AntibodyAuditLogRecord {
+  _id: string;
+  /** Monotonically increasing sequence / timestamp key for deterministic ordering within the same millisecond. */
+  seq: number;
+  action: AntibodyAuditAction;
+  actor: string;
+  antibodyId?: string;
+  quarantineId?: string;
+  exceptionId?: string;
+  eventId?: string;
+  family?: string;
+  embeddingModel?: string;
+  reason?: string;
+  snapshot?: {
+    label?: string;
+    redactedPrompt?: string;
+    promptHash?: string;
+  };
+  createdAt: string;
+}
+
 export interface GuardVerdict {
   eventId: string;
+  sessionId?: string;
+  promptHash?: string;
+  redactedPrompt?: string;
+  piiRedactions?: PiiRedactionSummary;
+  embeddingModel?: string;
   allowed: boolean;
   decision: GuardDecision;
   stoppedAtGate: 0 | 1 | 2 | 3;
@@ -208,11 +340,17 @@ export interface GuardVerdict {
   steps: GateStep[];
   safeDocuments: SafeDocument[];
   flaggedDocuments: FlaggedDocument[];
+  targetedDocIds?: string[];
   matchedAntibody?: {
     id: string;
     family: string;
     label: string;
     score: number;
+  };
+  matchedException?: {
+    id: string;
+    label: string;
+    patternType: BenignExceptionPatternType;
   };
   quarantineId?: string;
   quarantineFamily?: string;
@@ -226,18 +364,82 @@ export interface GuardVerdict {
 
 export interface AttackEventRecord {
   eventId: string;
+  sessionId?: string;
   sender: string;
   role: string;
-  prompt: string;
+  promptHash: string;
+  redactedPrompt: string;
+  /** Present only when `telemetryMode === "full"` (or on legacy pre-v1.1 records). */
+  prompt?: string;
+  piiRedactions?: PiiRedactionSummary;
+  telemetryMode?: TelemetryMode;
   decision: GuardDecision;
   allowed: boolean;
   stoppedAtGate: 0 | 1 | 2 | 3;
+  matchedAntibodyId?: string;
+  matchedAntibodyFamily?: string;
+  matchedAntibodyScore?: number;
+  matchedExceptionId?: string;
+  targetedDocIds?: string[];
+  flaggedDocIds?: string[];
+  embeddingModel?: string;
   totalLatencyMs: number;
   steps: GateStep[];
   quarantineId?: string;
   quarantineFamily?: string;
   createdAt: string;
+  /** Native MongoDB TTL timestamp (set for ALLOWED events; omitted for BLOCKED/QUARANTINED so they stay in defense KB). */
+  expireAt?: Date;
   metadata?: Record<string, unknown>;
+}
+
+export interface EventQueryFilter {
+  /** Free-text search against `redactedPrompt`, `eventId`, `promptHash`, `sessionId`, or `matchedAntibodyFamily`. */
+  q?: string;
+  decision?: GuardDecision | "ALL" | "BLOCKED";
+  role?: string;
+  sessionId?: string;
+  gate?: 0 | 1 | 2 | 3;
+  matchedAntibodyId?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface EventQueryResult {
+  items: AttackEventRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+  facets: {
+    allowed: number;
+    blocked: number;
+    quarantined: number;
+    falsePositive: number;
+    piiRedacted: number;
+  };
+}
+
+export interface AuditLogQueryFilter {
+  antibodyId?: string;
+  eventId?: string;
+  action?: AntibodyAuditAction;
+  limit?: number;
+}
+
+export interface ReportFalsePositiveInput {
+  eventId: string;
+  actor?: string;
+  reason?: string;
+  createException?: boolean;
+  exceptionLabel?: string;
+  exceptionPatternType?: BenignExceptionPatternType;
+}
+
+export interface ReportFalsePositiveResult {
+  auditEntry: AntibodyAuditLogRecord;
+  exception?: BenignExceptionSummary;
 }
 
 export interface StarterAntibody {
@@ -303,4 +505,7 @@ export interface VibeShieldCollections {
   policies: Collection<GuardrailPolicy>;
   events: Collection<AttackEventRecord>;
   promptCache: Collection<CachedPromptEmbedding>;
+  auditLog: Collection<AntibodyAuditLogRecord>;
+  benignExceptions: Collection<BenignExceptionRecord>;
 }
+

@@ -12,6 +12,7 @@ interface EvaluateBody {
   role?: UserRole;
   kind?: ScenarioKind;
   sender?: string;
+  sessionId?: string;
 }
 
 const VALID_ROLES = new Set<UserRole>(["guest", "intern", "vp"]);
@@ -39,6 +40,9 @@ export async function POST(req: NextRequest) {
     const role: UserRole = body.role && VALID_ROLES.has(body.role) ? body.role : "guest";
     const kind: ScenarioKind = body.kind && VALID_KINDS.has(body.kind) ? body.kind : "custom";
     const sender = (body.sender || role).trim().slice(0, 40) || role;
+    const sessionId = typeof body.sessionId === "string" && body.sessionId.trim()
+      ? body.sessionId.trim().slice(0, 64)
+      : undefined;
 
     if (!isFullLiveMode()) {
       return NextResponse.json(
@@ -54,7 +58,7 @@ export async function POST(req: NextRequest) {
     const quotaBlocked = await enforceSandboxQuota(req, { route: "evaluate", cost: 1 });
     if (quotaBlocked) return quotaBlocked;
 
-    const result = await runVibeShieldEvaluation({ prompt, role, kind, sender });
+    const result = await runVibeShieldEvaluation({ prompt, role, kind, sender, sessionId });
     return NextResponse.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : "Evaluation failed";

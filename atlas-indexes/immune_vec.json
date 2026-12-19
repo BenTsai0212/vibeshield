@@ -9,6 +9,14 @@
     {
       "type": "filter",
       "path": "family"
+    },
+    {
+      "type": "filter",
+      "path": "status"
+    },
+    {
+      "type": "filter",
+      "path": "embeddingModel"
     }
   ]
 }

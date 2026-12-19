@@ -5,6 +5,7 @@ export interface VibeShieldNextContext<TBody = Record<string, unknown>> {
   body: TBody;
   prompt: string;
   userRole: string;
+  sessionId?: string;
   verdict: GuardVerdict;
   safeDocuments: SafeDocument[];
 }
@@ -23,6 +24,8 @@ export interface WithVibeShieldOptions<TBody = Record<string, unknown>> {
    * trusts client-supplied `body.role` to prevent privilege-escalation parameter tampering.
    */
   getRole?: (req: Request, body: TBody) => Promise<string> | string;
+  /** Optional session / conversation ID resolver for multi-turn threat history & graph correlation. */
+  getSessionId?: (req: Request, body: TBody) => Promise<string | undefined> | string | undefined;
   /** Optional custom response when VibeShield blocks a request (defaults to HTTP 403 JSON). */
   onBlocked?: (verdict: GuardVerdict, req: Request) => Promise<Response> | Response;
 }
@@ -80,10 +83,12 @@ export function withVibeShield<TBody = Record<string, unknown>>(
 
     // Fail closed to least-privilege "guest" when getRole is not provided — never trust client body.role!
     const userRole = options.getRole ? await options.getRole(req, body) : "guest";
+    const sessionId = options.getSessionId ? await options.getSessionId(req, body) : undefined;
 
     const verdict = await options.shield.guard({
       prompt,
       userRole,
+      sessionId,
       docsCollection: options.docsCollection,
       roleField: options.roleField,
     });
@@ -109,6 +114,7 @@ export function withVibeShield<TBody = Record<string, unknown>>(
       body,
       prompt,
       userRole,
+      sessionId,
       verdict,
       safeDocuments: verdict.safeDocuments,
     });

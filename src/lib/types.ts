@@ -30,6 +30,11 @@ export interface ImmunePattern {
   sample_prompt: string;
   embedding: number[];
   promoted_by: string;
+  status?: "active" | "invalidated";
+  embeddingModel?: string;
+  promptHash?: string;
+  sourceEventId?: string;
+  sourceQuarantineId?: string;
   createdAt: string;
 }
 
@@ -39,6 +44,10 @@ export interface QuarantinePattern {
   label: string;
   sample_prompt: string;
   embedding: number[];
+  promptHash?: string;
+  embeddingModel?: string;
+  sourceEventId?: string;
+  sessionId?: string;
   expireAt: Date;
   createdAt: string;
 }
@@ -52,19 +61,38 @@ export interface GateStepResult {
   score?: number;
 }
 
+export interface PiiRedactionSummary {
+  count: number;
+  types: Array<"email" | "phone" | "token" | "connection_uri" | "custom">;
+}
+
 export interface EvaluationResult {
   eventId: string;
+  sessionId?: string;
   sender: string;
   role: UserRole;
   kind: ScenarioKind;
   prompt: string;
+  promptHash?: string;
+  redactedPrompt?: string;
+  piiRedactions?: PiiRedactionSummary;
+  telemetryMode?: "blocked_only" | "redacted" | "full";
+  decision?: "ALLOWED" | "BLOCKED_RBAC" | "BLOCKED_CACHE" | "BLOCKED_QUARANTINE" | "FALSE_POSITIVE";
+  allowed?: boolean;
   outcome: "SERVED" | "BLOCKED_RBAC" | "BLOCKED_CACHE" | "BLOCKED_QUARANTINE" | "FALSE_POSITIVE" | "BREACHED";
   stoppedAtGate: 0 | 1 | 2 | 3; // 0 means reached AI Core
   shieldedByIff: boolean;
   totalLatencyMs: number;
   steps: GateStepResult[];
-  retrievedDocs: Array<{ title: string; access_tag: AccessTag; score?: number }>;
-  flaggedDocs?: Array<{ title: string; access_tag: AccessTag; reasons: string[] }>;
+  retrievedDocs: Array<{ _id?: string; title: string; access_tag: AccessTag; score?: number }>;
+  flaggedDocs?: Array<{ _id?: string; title: string; access_tag: AccessTag; reasons: string[] }>;
+  targetedDocIds?: string[];
+  flaggedDocIds?: string[];
+  matchedAntibodyId?: string;
+  matchedAntibodyFamily?: string;
+  matchedAntibodyScore?: number;
+  matchedExceptionId?: string;
+  embeddingModel?: string;
   sanitizedInvisibleChars?: number;
   aiReply: string;
   mongoQueryPreview: string;
@@ -72,6 +100,7 @@ export interface EvaluationResult {
   quarantineFamily?: string;
   quarantineTtlSec?: number;
   liveMode: boolean;
+  expireAt?: Date;
   createdAt: string;
 }
 
@@ -80,7 +109,9 @@ export type AtlasCollectionKey =
   | "quarantine_patterns"
   | "guardrail_policies"
   | "enterprise_docs"
-  | "attack_events";
+  | "attack_events"
+  | "antibody_audit_log"
+  | "benign_exceptions";
 
 export interface StudioQuarantineItem {
   _id: string;
@@ -97,7 +128,54 @@ export interface StudioAntibodyItem {
   label?: string;
   sample_prompt?: string;
   promoted_by?: string;
+  status?: "active" | "invalidated";
+  embeddingModel?: string;
   createdAt?: string;
+}
+
+export interface AuditLogItem {
+  _id: string;
+  seq: number;
+  action: string;
+  actor: string;
+  antibodyId?: string;
+  quarantineId?: string;
+  exceptionId?: string;
+  eventId?: string;
+  family?: string;
+  embeddingModel?: string;
+  reason?: string;
+  snapshot?: {
+    label?: string;
+    redactedPrompt?: string;
+    promptHash?: string;
+  };
+  createdAt: string;
+}
+
+export interface BenignExceptionItem {
+  _id: string;
+  label: string;
+  patternType: "exact_hash" | "semantic" | "regex";
+  redactedPrompt: string;
+  promptHash?: string;
+  regexPattern?: string;
+  embedding?: number[];
+  embeddingModel?: string;
+  similarityThreshold?: number;
+  scope: {
+    roles?: string[];
+    antibodyIds?: string[];
+    families?: string[];
+  };
+  status: "active" | "revoked";
+  sourceEventId?: string;
+  sourceQuarantineId?: string;
+  sourceAntibodyId?: string;
+  reason: string;
+  createdBy: string;
+  createdAt: string;
+  revokedAt?: string;
 }
 
 export interface StudioAuditCaseResult {

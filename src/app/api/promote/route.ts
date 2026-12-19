@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "crypto";
+import { hashPromptCacheKey, redactPii, stripInvisibleUnicode } from "immunogate";
 import { isMongoConfigured, withCollections } from "@/lib/mongodb";
 import { enforceRateLimit } from "@/lib/rateLimit";
 
@@ -36,17 +37,48 @@ export async function POST(req: NextRequest) {
       if (!qDoc) return null;
 
       const antibodyId = `ab_${randomUUID().slice(0, 8)}`;
+      const redactedSample = redactPii(qDoc.sample_prompt).redacted;
+      const promptHash =
+        qDoc.promptHash || hashPromptCacheKey(stripInvisibleUnicode(qDoc.sample_prompt).normalized);
+      const nowIso = new Date().toISOString();
+
       await cols.immune.insertOne({
         _id: antibodyId,
         family: qDoc.family,
         label: qDoc.label,
-        sample_prompt: qDoc.sample_prompt,
+        sample_prompt: redactedSample,
         embedding: qDoc.embedding,
         promoted_by: promotedBy,
-        createdAt: new Date().toISOString(),
+        status: "active",
+        embeddingModel: qDoc.embeddingModel || "voyage-3.5",
+        promptHash,
+        ...(qDoc.sourceEventId ? { sourceEventId: qDoc.sourceEventId } : {}),
+        sourceQuarantineId: quarantineId,
+        createdAt: nowIso,
       });
 
       await cols.quarantine.deleteOne({ _id: quarantineId });
+
+      await cols.auditLog
+        .insertOne({
+          _id: `alog_${randomUUID().slice(0, 8)}`,
+          seq: Date.now(),
+          action: "promoted",
+          actor: promotedBy,
+          antibodyId,
+          quarantineId,
+          eventId: qDoc.sourceEventId,
+          family: qDoc.family,
+          embeddingModel: qDoc.embeddingModel || "voyage-3.5",
+          reason: "Promoted from TTL Quarantine to Gate 2 immune_memory",
+          snapshot: {
+            label: qDoc.label,
+            redactedPrompt: redactedSample,
+            promptHash,
+          },
+          createdAt: nowIso,
+        })
+        .catch(() => {});
 
       const antibodies = await cols.immune
         .find({}, { projection: { embedding: 0 } })

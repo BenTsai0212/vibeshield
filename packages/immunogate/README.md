@@ -53,6 +53,27 @@ export const POST = withImmunoGate(
 2. **Gate 2 — Semantic Immune Memory (`immune_memory`):** Blocks known and paraphrased jailbreaks via ~9ms Atlas vector lookup with **0 LLM tokens** (and supports reusing your RAG `queryVector` at zero extra embedding cost).
 3. **Gate 3 — Rerank Rescue + Native TTL Airlock (`quarantine_patterns`):** Uses Voyage `rerank-2.5` (or Gemini/OpenAI fallback) to rescue innocent customers from false positives, while isolating novel exploits in a MongoDB native TTL index (`expireAfterSeconds: 0`) until a human promotes them via `gate.promote()` or `npx immunogate studio`.
 
+## Privacy-First Prompt History & Defense Knowledge Base (`v1.1.0`)
+
+All telemetry lives in the same MongoDB Atlas database with privacy by default:
+
+```ts
+const gate = createImmunoGate({
+  mongoUri: process.env.MONGODB_URI!,
+  telemetryMode: "redacted", // "blocked_only" | "redacted" (default) | "full"
+  telemetry: {
+    allowedTtlSec: 7 * 24 * 3600, // Native MongoDB TTL on ALLOWED events (7 days)
+    blockedTtlSec: null,          // BLOCKED / QUARANTINED retained in Defense KB
+  },
+});
+```
+
+- **Automatic PII Redaction (`redactPii`):** Masks emails, phone numbers, API tokens/JWTs, and database connection URIs before writing to `attack_events` or `quarantine_patterns` (`prompt_cache` never stores raw plaintext prompts).
+- **Tiered Native MongoDB TTL:** `ALLOWED` events auto-expire via `attack_events.expireAt` (`expireAfterSeconds: 0`); blocked and quarantined threats omit `expireAt` to persist in your Defense Knowledge Base.
+- **Append-Only Governance (`antibody_audit_log`) & Scoped Exceptions (`benign_exceptions`):** Every quarantine, promotion, false-positive report, and exception lifecycle action is recorded append-only. Active scoped benign exceptions downgrade Gate 2 antibody hits to Gate 3 Rerank verification (and never bypass Gate 1 RBAC).
+- **Searchable Studio History:** Launch `npx immunogate studio` to search/filter Prompt History by text, `promptHash`, `sessionId`, decision, role, or gate, manage `benign_exceptions`, and inspect `antibody_audit_log`.
+
 ## Documentation & Live Interactive Sandbox
 - **Live Playground & Dev Studio:** https://immunogate.vercel.app
 - **Full Documentation, Security Model & Examples:** https://github.com/BenTsai0212/immunogate
+

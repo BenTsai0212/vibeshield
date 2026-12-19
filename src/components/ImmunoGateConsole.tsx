@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import StarshipRadarCanvas from "./StarshipRadarCanvas";
 import AtlasInlineInspector from "./AtlasInlineInspector";
 import QuickstartView from "./QuickstartView";
+import PromptHistoryView from "./PromptHistoryView";
 import type {
   EvaluationResult,
   GuardrailPolicy,
@@ -16,7 +17,7 @@ import type {
 } from "@/lib/types";
 
 type Lang = "en" | "zh";
-type TopTab = "playground" | "redteam" | "atlas";
+type TopTab = "playground" | "history" | "redteam" | "atlas";
 type AtlasSubTab = "memory" | "sdk";
 type InspectorSubTab = "mongo" | "docs";
 
@@ -267,11 +268,23 @@ export default function ImmunoGateConsole() {
     }
   }, []);
 
+  const sessionIdRef = useRef<string>("");
+
   useEffect(() => {
     if (typeof window !== "undefined") {
+      const existing = window.sessionStorage.getItem("immunogate_session_id");
+      if (existing) {
+        sessionIdRef.current = existing;
+      } else {
+        const nextId = `sess_${Math.random().toString(36).slice(2, 10)}`;
+        window.sessionStorage.setItem("immunogate_session_id", nextId);
+        sessionIdRef.current = nextId;
+      }
       const params = new URLSearchParams(window.location.search);
       const t = params.get("tab");
-      if (t === "audit" || t === "redteam" || params.get("mode") === "studio") {
+      if (t === "history" || t === "events" || t === "audit-log") {
+        setTab("history");
+      } else if (t === "audit" || t === "redteam" || params.get("mode") === "studio") {
         setTab("redteam");
       } else if (t === "immunity" || t === "policy" || t === "atlas") {
         setTab("atlas");
@@ -332,7 +345,10 @@ export default function ImmunoGateConsole() {
     setCallerRole(params.role);
     setIsEvaluating(true);
     try {
-      const { ok, data } = await postJson("/api/evaluate", params);
+      const { ok, data } = await postJson("/api/evaluate", {
+        ...params,
+        sessionId: sessionIdRef.current || undefined,
+      });
       if (!ok) {
         setBannerErr(String(data.error || "Evaluation failed"));
         return;
@@ -591,11 +607,12 @@ export default function ImmunoGateConsole() {
             </div>
           </div>
 
-          {/* 3 Clean Primary Tabs */}
+          {/* Primary Navigation Tabs */}
           <nav className="inline-flex items-center rounded-xl bg-[#031924] border border-[var(--border)] p-1 text-xs">
             {(
               [
                 ["playground", isZh ? "互動遊樂場" : "Playground"],
+                ["history", isZh ? "Prompt 歷史" : "History"],
                 ["redteam", isZh ? "OWASP 紅隊" : "Red-Team"],
                 ["atlas", isZh ? "Atlas 與 SDK" : "Atlas & SDK"],
               ] as const
@@ -1813,6 +1830,8 @@ export default function ImmunoGateConsole() {
             )}
           </div>
         )}
+
+        {tab === "history" && <PromptHistoryView lang={lang} />}
       </main>
 
       {/* Subtle 1-Line Standards & Benchmark Footer */}

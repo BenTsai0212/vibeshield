@@ -32,6 +32,8 @@ export async function GET() {
         policyDocs,
         enterpriseDocs,
         eventDocs,
+        auditLogDocs,
+        exceptionDocs,
         counts,
       ] = await Promise.all([
         cols.immune.find({}).sort({ createdAt: -1 }).limit(20).toArray(),
@@ -39,12 +41,16 @@ export async function GET() {
         cols.policies.find({}).limit(5).toArray(),
         cols.docs.find({}).limit(15).toArray(),
         cols.events.find({}).sort({ createdAt: -1 }).limit(15).toArray(),
+        cols.auditLog.find({}).sort({ seq: -1, createdAt: -1 }).limit(20).toArray(),
+        cols.benignExceptions.find({}).sort({ createdAt: -1 }).limit(20).toArray(),
         Promise.all([
           cols.immune.countDocuments(),
           cols.quarantine.countDocuments(),
           cols.policies.countDocuments(),
           cols.docs.countDocuments(),
           cols.events.countDocuments(),
+          cols.auditLog.countDocuments(),
+          cols.benignExceptions.countDocuments(),
         ]),
       ]);
 
@@ -85,8 +91,21 @@ export async function GET() {
           },
           attack_events: {
             count: counts[4],
-            desc: "Audit Log · Every evaluation & live mobile /raid shot stored in Atlas",
+            desc: "Prompt History & Defense KB · PII-redacted events with tiered Native TTL",
             docs: eventDocs,
+          },
+          antibody_audit_log: {
+            count: counts[5],
+            desc: "Append-Only Governance Log · Immutable lifecycle & False Positive trail (ADR 0013)",
+            docs: auditLogDocs,
+          },
+          benign_exceptions: {
+            count: counts[6],
+            desc: "Scoped Benign Exceptions · Distilled from False Positives (escalate to Gate 3)",
+            docs: exceptionDocs.map(({ embedding, ...rest }) => ({
+              ...rest,
+              ...(embedding ? { embedding: summarizeEmbedding(embedding) } : {}),
+            })),
           },
         },
       };

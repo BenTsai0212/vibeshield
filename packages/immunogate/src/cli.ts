@@ -119,7 +119,7 @@ async function runInit(flags: Record<string, string | boolean>): Promise<void> {
     });
 
     console.log(`\n${c.green}✓ Collections ready:${c.reset} ${res.collectionsReady.join(", ")}`);
-    console.log(`${c.green}✓ Native TTL Index:${c.reset} quarantine_patterns.expireAt (expireAfterSeconds: 0)`);
+    console.log(`${c.green}✓ Native TTL Indexes:${c.reset} quarantine_patterns, attack_events (tiered), prompt_cache (expireAfterSeconds: 0)`);
     console.log(`${c.green}✓ Guardrail Policy:${c.reset} v${res.policyVersion.toFixed(1)} (active)`);
     console.log(
       `${c.green}✓ OWASP Antibodies:${c.reset} ${res.seededAntibodies > 0 ? `seeded ${res.seededAntibodies} new patterns` : "already seeded (idempotent)"}`

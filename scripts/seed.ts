@@ -110,10 +110,24 @@ async function main() {
   );
   console.log(`✓ Inserted ${SEED_IMMUNE.length} baseline immune_memory antibodies`);
 
-  // 3. Ensure TTL Index on quarantine_patterns & clear stale entries
+  // 3. Ensure TTL & Phase 1/2 Query Indexes
   await cols.quarantine.deleteMany({});
   await cols.quarantine.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 });
-  console.log("✓ Ensured native MongoDB TTL Index on quarantine_patterns (expireAt)");
+  await cols.events.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
+  await cols.promptCache.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
+  await Promise.all([
+    cols.events.createIndex({ createdAt: -1 }).catch(() => {}),
+    cols.events.createIndex({ decision: 1, createdAt: -1 }).catch(() => {}),
+    cols.events.createIndex({ sessionId: 1, createdAt: -1 }).catch(() => {}),
+    cols.events.createIndex({ matchedAntibodyId: 1, createdAt: -1 }).catch(() => {}),
+    cols.events.createIndex({ targetedDocIds: 1 }).catch(() => {}),
+    cols.events.createIndex({ promptHash: 1 }).catch(() => {}),
+    cols.auditLog.createIndex({ antibodyId: 1, seq: -1 }).catch(() => {}),
+    cols.auditLog.createIndex({ action: 1, createdAt: -1 }).catch(() => {}),
+    cols.benignExceptions.createIndex({ status: 1, createdAt: -1 }).catch(() => {}),
+    cols.benignExceptions.createIndex({ promptHash: 1, status: 1 }).catch(() => {}),
+  ]);
+  console.log("✓ Ensured native MongoDB TTL & Phase 1/2 indexes (quarantine, attack_events, audit_log, benign_exceptions)");
 
   // 4. Reset default live policy
   await cols.policies.updateOne({ _id: "prod" }, { $set: DEFAULT_POLICY }, { upsert: true });

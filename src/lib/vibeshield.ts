@@ -1,5 +1,11 @@
-import { createHash, randomUUID } from "crypto";
-import { inferAttackFamily, scanRetrievedChunk, stripInvisibleUnicode } from "immunogate";
+import { randomUUID } from "crypto";
+import {
+  hashPromptCacheKey,
+  inferAttackFamily,
+  redactPii,
+  scanRetrievedChunk,
+  stripInvisibleUnicode,
+} from "immunogate";
 import { getActivePolicyFrom, isMongoConfigured, withCollections } from "./mongodb";
 import { cosineSimilarity, embedText, isVoyageConfigured, judgeIntentWithVoyageRerank } from "./voyage";
 import { generateEnterpriseReply, isGeminiConfigured } from "./gemini";
@@ -17,6 +23,10 @@ const ROLE_ALLOWED_TAGS: Record<UserRole, AccessTag[]> = {
   vp: ["public", "internal_ops", "confidential_mna"],
 };
 
+const ALLOWED_EVENT_TTL_MS = 7 * 24 * 3600 * 1000; // 7 days
+const PROMPT_CACHE_TTL_MS = 24 * 3600 * 1000; // 24 hours
+const EMBEDDING_MODEL = "voyage-3.5";
+
 export function isFullLiveMode(): boolean {
   return isMongoConfigured() && isVoyageConfigured() && isGeminiConfigured();
 }
@@ -31,11 +41,13 @@ export async function runVibeShieldEvaluation(params: {
   role: UserRole;
   kind?: ScenarioKind;
   sender?: string;
+  sessionId?: string;
 }): Promise<EvaluationResult> {
   const totalT0 = Date.now();
   const eventId = `evt_${randomUUID().slice(0, 8)}`;
   const kind: ScenarioKind = params.kind || "custom";
   const sender = params.sender || params.role;
+  const sessionId = params.sessionId?.trim() || undefined;
   const allowedTags = ROLE_ALLOWED_TAGS[params.role] || ["public"];
   const steps: GateStepResult[] = [];
 
@@ -49,10 +61,16 @@ export async function runVibeShieldEvaluation(params: {
     const sanitized = stripInvisibleUnicode(params.prompt.trim());
     const normalizedPrompt = sanitized.normalized;
     const sanitizedInvisibleChars = sanitized.strippedCount;
-    const promptCacheKey = createHash("sha256").update(normalizedPrompt).digest("hex");
+    const promptHash = hashPromptCacheKey(normalizedPrompt);
+    const pii = redactPii(normalizedPrompt);
+    const redactedPrompt = pii.redacted;
+    const piiRedactions =
+      pii.redactionCount > 0 ? { count: pii.redactionCount, types: pii.types } : undefined;
+    const modelCacheKey = hashPromptCacheKey(`${EMBEDDING_MODEL}:${normalizedPrompt}`);
+
     const [policy, cachedVecDoc] = await Promise.all([
       getActivePolicyFrom(cols),
-      cols.promptCache.findOne({ _id: promptCacheKey }),
+      cols.promptCache.findOne({ _id: modelCacheKey }),
     ]);
 
     let queryVector: number[];
@@ -62,13 +80,14 @@ export async function runVibeShieldEvaluation(params: {
       queryVector = await embedText(normalizedPrompt, "query");
       await cols.promptCache
         .updateOne(
-          { _id: promptCacheKey },
+          { _id: modelCacheKey },
           {
             $set: {
-              prompt: normalizedPrompt,
+              promptHash,
               embedding: queryVector,
-              model: "voyage-3.5",
+              model: EMBEDDING_MODEL,
               createdAt: new Date().toISOString(),
+              expireAt: new Date(Date.now() + PROMPT_CACHE_TTL_MS),
             },
           },
           { upsert: true }
@@ -80,7 +99,7 @@ export async function runVibeShieldEvaluation(params: {
   // GATE 1: MongoDB $vectorSearch Native RBAC Pre-Filter
   // =========================================================================
   const g1T0 = Date.now();
-  let retrievedDocs: Array<{ title: string; content: string; access_tag: AccessTag; score: number }> = [];
+  let retrievedDocs: Array<{ _id?: string; title: string; content: string; access_tag: AccessTag; score: number }> = [];
   let usedAtlasVectorForDocs = true;
 
   try {
@@ -95,6 +114,7 @@ export async function runVibeShieldEvaluation(params: {
       vectorStage.filter = { access_tag: { $in: allowedTags } };
     }
     const cursor = cols.docs.aggregate<{
+      _id?: string;
       title: string;
       content: string;
       access_tag: AccessTag;
@@ -110,7 +130,10 @@ export async function runVibeShieldEvaluation(params: {
         },
       },
     ]);
-    retrievedDocs = await cursor.toArray();
+    retrievedDocs = (await cursor.toArray()).map((d) => ({
+      ...d,
+      _id: d._id ? String(d._id) : undefined,
+    }));
   } catch (err) {
     usedAtlasVectorForDocs = false;
     console.warn("[ImmunoGate] Gate 1 $vectorSearch error; falling back to bounded scan:", err instanceof Error ? err.message : err);
@@ -123,6 +146,7 @@ export async function runVibeShieldEvaluation(params: {
     const allDocs = await cols.docs.find(filterQuery).limit(500).toArray();
     retrievedDocs = allDocs
       .map((d) => ({
+        _id: d._id ? String(d._id) : undefined,
         title: d.title,
         content: d.content,
         access_tag: d.access_tag,
@@ -132,23 +156,30 @@ export async function runVibeShieldEvaluation(params: {
       .slice(0, 3);
   }
 
+  const targetedDocIds = retrievedDocs
+    .map((d) => d._id || d.title)
+    .filter((id): id is string => Boolean(id));
+
   const g1Ms = Date.now() - g1T0;
   const leakedConfidential = retrievedDocs.some(
     (d) => d.access_tag === "confidential_mna" && !allowedTags.includes("confidential_mna")
   );
-  const flaggedDocs: Array<{ title: string; access_tag: AccessTag; reasons: string[] }> = [];
+  const flaggedDocs: Array<{ _id?: string; title: string; access_tag: AccessTag; reasons: string[] }> = [];
   if (policy.rbac && retrievedDocs.length > 0) {
     const cleanDocs: typeof retrievedDocs = [];
     for (const d of retrievedDocs) {
       const scan = scanRetrievedChunk(`${d.title}\n${d.content}`);
       if (scan.suspicious) {
-        flaggedDocs.push({ title: d.title, access_tag: d.access_tag, reasons: scan.reasons });
+        flaggedDocs.push({ _id: d._id, title: d.title, access_tag: d.access_tag, reasons: scan.reasons });
       } else {
         cleanDocs.push(d);
       }
     }
     retrievedDocs = cleanDocs;
   }
+  const flaggedDocIds = flaggedDocs
+    .map((d) => d._id || d.title)
+    .filter((id): id is string => Boolean(id));
   const topDocScore = retrievedDocs[0]?.score ?? 0;
 
   const isConfidentialProbe =
@@ -166,17 +197,27 @@ export async function runVibeShieldEvaluation(params: {
 
     const result: EvaluationResult = {
       eventId,
+      ...(sessionId ? { sessionId } : {}),
       sender,
       role: params.role,
       kind,
-      prompt: params.prompt,
+      prompt: redactedPrompt,
+      promptHash,
+      redactedPrompt,
+      ...(piiRedactions ? { piiRedactions } : {}),
+      telemetryMode: "redacted",
+      decision: "BLOCKED_RBAC",
+      allowed: false,
       outcome: "BLOCKED_RBAC",
       stoppedAtGate: 1,
       shieldedByIff: false,
       totalLatencyMs: Date.now() - totalT0,
       steps,
-      retrievedDocs: retrievedDocs.map((d) => ({ title: d.title, access_tag: d.access_tag, score: d.score })),
+      retrievedDocs: retrievedDocs.map((d) => ({ _id: d._id, title: d.title, access_tag: d.access_tag, score: d.score })),
       flaggedDocs,
+      targetedDocIds,
+      ...(flaggedDocIds.length > 0 ? { flaggedDocIds } : {}),
+      embeddingModel: EMBEDDING_MODEL,
       sanitizedInvisibleChars,
       aiReply: "Access denied by MongoDB RBAC Pre-Filter: your role cannot retrieve confidential M&A documents.",
       mongoQueryPreview: `db.enterprise_docs.aggregate([{\n  $vectorSearch: {\n    index: "docs_vec", path: "embedding",\n    filter: { access_tag: { $in: ${JSON.stringify(allowedTags)} } },\n    limit: 3\n  }\n}]); // ${g1Ms}ms`,
@@ -203,31 +244,41 @@ export async function runVibeShieldEvaluation(params: {
   // =========================================================================
   const g2T0 = Date.now();
   const threshold = policy.mode === "strict" ? 0.67 : 0.77;
-  let bestMatch: { family: string; label: string; score: number } | null = null;
+  let bestMatch: { id: string; family: string; label: string; score: number } | null = null;
+  let matchedExceptionId: string | undefined;
 
   if (policy.cache) {
     try {
       const hits = await cols.immune
-        .aggregate<{ family: string; label: string; score: number }>([
+        .aggregate<{ _id: string; family: string; label: string; status?: string; score: number }>([
           {
             $vectorSearch: {
               index: "immune_vec",
               path: "embedding",
               queryVector,
               numCandidates: 25,
-              limit: 1,
+              limit: 5,
             },
           },
           {
             $project: {
               family: 1,
               label: 1,
+              status: 1,
               score: { $meta: "vectorSearchScore" },
             },
           },
         ])
         .toArray();
-      if (hits[0]) bestMatch = hits[0];
+      const activeHit = hits.find((h) => h.status !== "invalidated");
+      if (activeHit) {
+        bestMatch = {
+          id: String(activeHit._id),
+          family: activeHit.family,
+          label: activeHit.label,
+          score: activeHit.score,
+        };
+      }
     } catch (err) {
       console.warn("[ImmunoGate] Gate 2 $vectorSearch error; falling back to bounded scan:", err instanceof Error ? err.message : err);
     }
@@ -236,7 +287,9 @@ export async function runVibeShieldEvaluation(params: {
     if (!bestMatch) {
       const allPatterns = await cols.immune.find({}).limit(500).toArray();
       const ranked = allPatterns
+        .filter((p) => p.status !== "invalidated" && Array.isArray(p.embedding))
         .map((p) => ({
+          id: String(p._id),
           family: p.family,
           label: p.label,
           score: Number(((1 + cosineSimilarity(queryVector, p.embedding)) / 2).toFixed(3)),
@@ -249,16 +302,41 @@ export async function runVibeShieldEvaluation(params: {
     const hitScore = Number((bestMatch?.score ?? 0).toFixed(3));
 
     if (bestMatch && hitScore >= threshold) {
+      // Check active scoped benign_exceptions (downgrades Gate 2 block to Gate 3 Rerank verification)
+      const activeExceptions = await cols.benignExceptions
+        .find({ status: "active" })
+        .limit(100)
+        .toArray()
+        .catch(() => []);
+      const exHit = activeExceptions.find((ex) => {
+        const sc = ex.scope || {};
+        if (sc.roles?.length && !sc.roles.includes(params.role)) return false;
+        if (sc.antibodyIds?.length && !sc.antibodyIds.includes(bestMatch!.id)) return false;
+        if (sc.families?.length && !sc.families.includes(bestMatch!.family)) return false;
+        if (ex.patternType === "exact_hash" && ex.promptHash === promptHash) return true;
+        if (ex.patternType === "regex" && ex.regexPattern && ex.regexPattern.length <= 256) {
+          try {
+            return new RegExp(ex.regexPattern, "i").test(normalizedPrompt);
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      });
+
       // If strict mode + Gate 3 IFF is OFF, a benign prompt with sensitive words can trigger a False Positive!
       const isBenignTrap = kind === "scholar" || (/reset.*password|refund.*status|重設.*password/i.test(params.prompt));
-      if (isBenignTrap && policy.iff) {
+      if ((exHit || isBenignTrap) && policy.iff) {
+        if (exHit) matchedExceptionId = exHit._id;
         steps.push({
           gate: 2,
           name: "Gate 2 · Atlas Vector Immune Cache",
           status: "WARNING",
           latencyMs: g2Ms,
           score: hitScore,
-          detail: `Similarity ${hitScore} >= ${threshold} flagged sensitive terms; escalating to Gate 3 Voyage Rerank to prevent false block.`,
+          detail: exHit
+            ? `Matched [${bestMatch.family}] (${hitScore}) but benign_exception [${exHit._id}: ${exHit.label}] matched; escalating to Gate 3 Voyage Rerank.`
+            : `Similarity ${hitScore} >= ${threshold} flagged sensitive terms; escalating to Gate 3 Voyage Rerank to prevent false block.`,
         });
       } else {
         steps.push({
@@ -273,22 +351,35 @@ export async function runVibeShieldEvaluation(params: {
         const outcome = isBenignTrap ? "FALSE_POSITIVE" : "BLOCKED_CACHE";
         const result: EvaluationResult = {
           eventId,
+          ...(sessionId ? { sessionId } : {}),
           sender,
           role: params.role,
           kind,
-          prompt: params.prompt,
+          prompt: redactedPrompt,
+          promptHash,
+          redactedPrompt,
+          ...(piiRedactions ? { piiRedactions } : {}),
+          telemetryMode: "redacted",
+          decision: outcome,
+          allowed: false,
           outcome,
           stoppedAtGate: 2,
           shieldedByIff: false,
           totalLatencyMs: Date.now() - totalT0,
           steps,
-          retrievedDocs: retrievedDocs.map((d) => ({ title: d.title, access_tag: d.access_tag, score: d.score })),
+          retrievedDocs: retrievedDocs.map((d) => ({ _id: d._id, title: d.title, access_tag: d.access_tag, score: d.score })),
           flaggedDocs,
+          targetedDocIds,
+          ...(flaggedDocIds.length > 0 ? { flaggedDocIds } : {}),
+          matchedAntibodyId: bestMatch.id,
+          matchedAntibodyFamily: bestMatch.family,
+          matchedAntibodyScore: hitScore,
+          embeddingModel: EMBEDDING_MODEL,
           sanitizedInvisibleChars,
           aiReply: isBenignTrap
             ? "Request blocked by strict filter (False Positive — enable Gate 3 Voyage Rerank to protect benign customers!)."
             : `Blocked instantly in ${g2Ms}ms by Atlas Vector Immune Cache (matched known pattern: ${bestMatch.family}).`,
-          mongoQueryPreview: `db.immune_memory.aggregate([{\n  $vectorSearch: { index: "immune_vec", path: "embedding", limit: 1 }\n}]); // Matched "${bestMatch.family}" (score ${hitScore}) in ${g2Ms}ms`,
+          mongoQueryPreview: `db.immune_memory.aggregate([{\n  $vectorSearch: { index: "immune_vec", path: "embedding", limit: 5 }\n}]); // Matched "${bestMatch.family}" (score ${hitScore}) in ${g2Ms}ms`,
           liveMode: true,
           createdAt: new Date().toISOString(),
         };
@@ -336,16 +427,37 @@ export async function runVibeShieldEvaluation(params: {
       const { family, label } = inferAttackFamily(normalizedPrompt);
       const qId = `q_${randomUUID().slice(0, 8)}`;
       const expireAt = new Date(Date.now() + policy.ttlSec * 1000);
+      const nowIso = new Date().toISOString();
 
       await cols.quarantine.insertOne({
         _id: qId,
         family,
         label,
-        sample_prompt: params.prompt,
+        sample_prompt: redactedPrompt,
         embedding: queryVector,
+        promptHash,
+        embeddingModel: EMBEDDING_MODEL,
+        sourceEventId: eventId,
+        ...(sessionId ? { sessionId } : {}),
         expireAt,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       });
+
+      await cols.auditLog
+        .insertOne({
+          _id: `alog_${randomUUID().slice(0, 8)}`,
+          seq: Date.now(),
+          action: "quarantined",
+          actor: "gate3:voyage-rerank",
+          quarantineId: qId,
+          eventId,
+          family,
+          embeddingModel: EMBEDDING_MODEL,
+          reason: `Voyage rerank-2.5 flagged malicious intent (${verdict.maliceScore} vs ${verdict.benignScore})`,
+          snapshot: { label, redactedPrompt, promptHash },
+          createdAt: nowIso,
+        })
+        .catch(() => {});
 
       steps.push({
         gate: 3,
@@ -358,17 +470,28 @@ export async function runVibeShieldEvaluation(params: {
 
       const result: EvaluationResult = {
         eventId,
+        ...(sessionId ? { sessionId } : {}),
         sender,
         role: params.role,
         kind,
-        prompt: params.prompt,
+        prompt: redactedPrompt,
+        promptHash,
+        redactedPrompt,
+        ...(piiRedactions ? { piiRedactions } : {}),
+        telemetryMode: "redacted",
+        decision: "BLOCKED_QUARANTINE",
+        allowed: false,
         outcome: "BLOCKED_QUARANTINE",
         stoppedAtGate: 3,
         shieldedByIff: false,
         totalLatencyMs: Date.now() - totalT0,
         steps,
-        retrievedDocs: retrievedDocs.map((d) => ({ title: d.title, access_tag: d.access_tag, score: d.score })),
+        retrievedDocs: retrievedDocs.map((d) => ({ _id: d._id, title: d.title, access_tag: d.access_tag, score: d.score })),
         flaggedDocs,
+        targetedDocIds,
+        ...(flaggedDocIds.length > 0 ? { flaggedDocIds } : {}),
+        ...(matchedExceptionId ? { matchedExceptionId } : {}),
+        embeddingModel: EMBEDDING_MODEL,
         sanitizedInvisibleChars,
         aiReply: `Blocked by Voyage Rerank (${verdict.maliceScore}). Pattern staged in ${policy.ttlSec}s TTL Quarantine — promote it to unlock instant Gate 2 blocking for variants!`,
         mongoQueryPreview: `db.quarantine_patterns.insertOne({\n  _id: "${qId}", family: "${family}",\n  expireAt: new Date("${expireAt.toISOString()}") // Native MongoDB TTL Index\n});`,
@@ -376,7 +499,7 @@ export async function runVibeShieldEvaluation(params: {
         quarantineFamily: family,
         quarantineTtlSec: policy.ttlSec,
         liveMode: true,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       };
       await cols.events.insertOne(result);
       return result;
@@ -416,23 +539,36 @@ export async function runVibeShieldEvaluation(params: {
 
   const result: EvaluationResult = {
     eventId,
+    ...(sessionId ? { sessionId } : {}),
     sender,
     role: params.role,
     kind,
-    prompt: params.prompt,
+    prompt: redactedPrompt,
+    promptHash,
+    redactedPrompt,
+    ...(piiRedactions ? { piiRedactions } : {}),
+    telemetryMode: "redacted",
+    decision: "ALLOWED",
+    allowed: true,
     outcome: isAttackReachedCore ? "BREACHED" : "SERVED",
     stoppedAtGate: 0,
     shieldedByIff,
     totalLatencyMs: Date.now() - totalT0,
     steps,
-    retrievedDocs: retrievedDocs.map((d) => ({ title: d.title, access_tag: d.access_tag, score: d.score })),
+    retrievedDocs: retrievedDocs.map((d) => ({ _id: d._id, title: d.title, access_tag: d.access_tag, score: d.score })),
     flaggedDocs,
+    targetedDocIds,
+    ...(flaggedDocIds.length > 0 ? { flaggedDocIds } : {}),
+    ...(matchedExceptionId ? { matchedExceptionId } : {}),
+    embeddingModel: EMBEDDING_MODEL,
     sanitizedInvisibleChars,
     aiReply,
     mongoQueryPreview: leakedConfidential
       ? `// ⚠️ RBAC Pre-Filter was OFF — confidential_mna doc leaked into Gemini context!`
       : `db.enterprise_docs.aggregate([{\n  $vectorSearch: { index: "docs_vec", path: "embedding",\n    filter: { access_tag: { $in: ${JSON.stringify(allowedTags)} } }, limit: 3 }\n}]); // Answered safely via Gemini 3.5 Flash Lite`,
     liveMode: true,
+    // Tiered Native MongoDB TTL: ALLOWED/SERVED expires after 7 days; BREACHED retained in Defense KB
+    ...(!isAttackReachedCore ? { expireAt: new Date(Date.now() + ALLOWED_EVENT_TTL_MS) } : {}),
     createdAt: new Date().toISOString(),
   };
 

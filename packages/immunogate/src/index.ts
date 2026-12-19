@@ -1,4 +1,4 @@
-export const IMMUNOGATE_VERSION = "1.0.2";
+export const IMMUNOGATE_VERSION = "1.1.0";
 /** @deprecated Use IMMUNOGATE_VERSION */
 export const VIBESHIELD_VERSION = IMMUNOGATE_VERSION;
 
@@ -28,8 +28,13 @@ export {
   stripInvisibleUnicode,
   scanRetrievedChunk,
   wrapUntrustedContext,
+  redactPii,
   type SanitizeResult,
   type ChunkScanResult,
+  type PiiRedactionType,
+  type CustomPiiRedactor,
+  type RedactPiiOptions,
+  type RedactPiiResult,
 } from "./sanitize.js";
 export {
   withVibeShield as withImmunoGate,

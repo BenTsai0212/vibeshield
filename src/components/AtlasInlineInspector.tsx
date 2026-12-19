@@ -21,9 +21,11 @@ interface CollectionsApiResponse {
 const COLLECTION_ORDER: Array<{ key: AtlasCollectionKey; label: string }> = [
   { key: "immune_memory", label: "immune_memory" },
   { key: "quarantine_patterns", label: "quarantine_patterns" },
+  { key: "attack_events", label: "attack_events" },
+  { key: "antibody_audit_log", label: "antibody_audit_log" },
+  { key: "benign_exceptions", label: "benign_exceptions" },
   { key: "enterprise_docs", label: "enterprise_docs" },
   { key: "guardrail_policies", label: "guardrail_policies" },
-  { key: "attack_events", label: "attack_events" },
 ];
 
 export default function AtlasInlineInspector({ lang }: { lang: "en" | "zh" }) {

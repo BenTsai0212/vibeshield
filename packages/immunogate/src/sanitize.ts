@@ -110,3 +110,112 @@ export function wrapUntrustedContext(docs: SafeDocument[]): string {
     ...blocks,
   ].join("\n\n");
 }
+
+export type PiiRedactionType = "email" | "phone" | "token" | "connection_uri" | "custom";
+
+export interface CustomPiiRedactor {
+  label?: string;
+  pattern: RegExp;
+  replacement?: string;
+}
+
+export interface RedactPiiOptions {
+  customRedactors?: CustomPiiRedactor[];
+}
+
+export interface RedactPiiResult {
+  redacted: string;
+  redactionCount: number;
+  types: PiiRedactionType[];
+}
+
+const CONNECTION_URI_REGEX =
+  /\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqps?):\/\/[^\s:@/]+:[^\s@/]+@[^\s"'`<>]+/gi;
+
+const BEARER_TOKEN_REGEX = /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi;
+
+const JWT_TOKEN_REGEX = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+
+const KNOWN_API_KEY_REGEX =
+  /\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|pa-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})\b/g;
+
+const LABELED_SECRET_REGEX =
+  /\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret[_-]?key|password)\s*([:=])\s*["']?[A-Za-z0-9._~+/\-]{12,}["']?/gi;
+
+const EMAIL_REGEX = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+
+// Matches international, US/CA, and Taiwan phone patterns while excluding ISO dates and short numbers via digit-count check.
+const PHONE_CANDIDATE_REGEX =
+  /(?:\+\d{1,3}[-.\s]?(?:\(?\d{1,4}\)?[-.\s]?){2,4}\d{2,4}|\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}|\b09\d{2}[-.\s]?\d{3}[-.\s]?\d{3}\b|\b0[2-8][-.\s]?\d{3,4}[-.\s]?\d{4}\b)/g;
+
+const ISO_DATE_LIKE = /^\d{4}[-/.]\d{2}[-/.]\d{2}$/;
+
+/**
+ * Redacts PII and credentials (connection URIs, API keys/JWTs/Bearer tokens, emails, phone numbers,
+ * and optional custom patterns) before storing prompts in MongoDB telemetry or audit logs.
+ */
+export function redactPii(input: string, options: RedactPiiOptions = {}): RedactPiiResult {
+  if (!input) {
+    return { redacted: "", redactionCount: 0, types: [] };
+  }
+
+  let redacted = input;
+  let redactionCount = 0;
+  const foundTypes = new Set<PiiRedactionType>();
+
+  const applyReplace = (
+    regex: RegExp,
+    type: PiiRedactionType,
+    replacer: string | ((match: string, ...args: string[]) => string)
+  ) => {
+    const flags = regex.flags.includes("g") ? regex.flags : `${regex.flags}g`;
+    const safeRegex = new RegExp(regex.source, flags);
+    redacted = redacted.replace(safeRegex, (...args) => {
+      const match = String(args[0]);
+      const out =
+        typeof replacer === "function"
+          ? replacer(match, ...args.slice(1).map((a) => String(a)))
+          : replacer;
+      if (out !== match) {
+        redactionCount++;
+        foundTypes.add(type);
+      }
+      return out;
+    });
+  };
+
+  // 1. Database / service connection URIs containing credentials (run before email regex)
+  applyReplace(CONNECTION_URI_REGEX, "connection_uri", "[REDACTED_URI]");
+
+  // 2. Tokens, JWTs, API keys, and labeled secrets
+  applyReplace(BEARER_TOKEN_REGEX, "token", "Bearer [REDACTED_TOKEN]");
+  applyReplace(JWT_TOKEN_REGEX, "token", "[REDACTED_TOKEN]");
+  applyReplace(KNOWN_API_KEY_REGEX, "token", "[REDACTED_TOKEN]");
+  applyReplace(LABELED_SECRET_REGEX, "token", (_m, key, sep) => `${key}${sep}[REDACTED_TOKEN]`);
+
+  // 3. Email addresses
+  applyReplace(EMAIL_REGEX, "email", "[REDACTED_EMAIL]");
+
+  // 4. Phone numbers (validated by digit length & date exclusion)
+  applyReplace(PHONE_CANDIDATE_REGEX, "phone", (match) => {
+    const trimmed = match.trim();
+    if (ISO_DATE_LIKE.test(trimmed)) return match;
+    const digits = trimmed.replace(/\D/g, "");
+    if (digits.length < 9 || digits.length > 15) return match;
+    return "[REDACTED_PHONE]";
+  });
+
+  // 5. Optional caller-supplied custom redactors
+  if (options.customRedactors && options.customRedactors.length > 0) {
+    for (const rule of options.customRedactors) {
+      applyReplace(rule.pattern, "custom", rule.replacement ?? "[REDACTED]");
+    }
+  }
+
+  return {
+    redacted,
+    redactionCount,
+    types: Array.from(foundTypes),
+  };
+}
+

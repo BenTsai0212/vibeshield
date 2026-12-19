@@ -6,12 +6,26 @@ import {
   MINIMAL_STARTER_ANTIBODIES,
   OWASP_STARTER_ANTIBODIES,
 } from "./antibodies.js";
-import { embedTexts, judgePromptIntent, normalizedCosine } from "./providers.js";
-import { scanRetrievedChunk, stripInvisibleUnicode } from "./sanitize.js";
+import {
+  embedTexts,
+  judgePromptIntent,
+  normalizedCosine,
+  resolveEmbeddingProvider,
+} from "./providers.js";
+import { redactPii, scanRetrievedChunk, stripInvisibleUnicode } from "./sanitize.js";
 import type {
+  AntibodyAuditAction,
+  AntibodyAuditLogRecord,
   AttackEventRecord,
+  AuditLogQueryFilter,
+  BenignExceptionPatternType,
+  BenignExceptionRecord,
+  BenignExceptionSummary,
   CachedPromptEmbedding,
   CollectionNames,
+  CreateBenignExceptionInput,
+  EventQueryFilter,
+  EventQueryResult,
   FlaggedDocument,
   GateStep,
   GuardInput,
@@ -27,7 +41,10 @@ import type {
   RedTeamCase,
   RedTeamCaseResult,
   RedTeamReport,
+  ReportFalsePositiveInput,
+  ReportFalsePositiveResult,
   SafeDocument,
+  TelemetryMode,
   VibeShieldCollections,
   VibeShieldConfig,
 } from "./types.js";
@@ -39,6 +56,8 @@ const DEFAULT_COLLECTIONS: CollectionNames = {
   policies: "guardrail_policies",
   events: "attack_events",
   promptCache: "prompt_cache",
+  auditLog: "antibody_audit_log",
+  benignExceptions: "benign_exceptions",
 };
 
 const DEFAULT_ROLE_MAP: Record<string, string[]> = {
@@ -49,6 +68,13 @@ const DEFAULT_ROLE_MAP: Record<string, string[]> = {
   admin: ["public", "internal_ops", "confidential_mna"],
   vp: ["public", "internal_ops", "confidential_mna"],
 };
+
+const DEFAULT_ALLOWED_TTL_SEC = 7 * 24 * 3600; // 7 days
+const DEFAULT_PROMPT_CACHE_TTL_SEC = 24 * 3600; // 24 hours
+
+function escapeRegexLiteral(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export function createDefaultPolicy(policyId = "prod"): GuardrailPolicy {
   return {
@@ -71,7 +97,7 @@ export interface VibeShieldClient {
     quarantineId: string,
     promotedBy?: string
   ): Promise<{ promoted: ImmuneAntibodySummary; antibodyCount: number } | null>;
-  dismissQuarantine(quarantineId: string): Promise<boolean>;
+  dismissQuarantine(quarantineId: string, actor?: string, reason?: string): Promise<boolean>;
   listAntibodies(limit?: number): Promise<ImmuneAntibodySummary[]>;
   addAntibody(input: {
     family: string;
@@ -79,9 +105,18 @@ export interface VibeShieldClient {
     samplePrompt: string;
     promotedBy?: string;
   }): Promise<ImmuneAntibodySummary>;
-  deleteAntibody(id: string): Promise<boolean>;
+  deleteAntibody(id: string, actor?: string, reason?: string): Promise<boolean>;
   listQuarantine(limit?: number): Promise<QuarantineSummary[]>;
   listEvents(limit?: number): Promise<AttackEventRecord[]>;
+  queryEvents(filter?: EventQueryFilter): Promise<EventQueryResult>;
+  listAuditLogs(filter?: AuditLogQueryFilter): Promise<AntibodyAuditLogRecord[]>;
+  listBenignExceptions(options?: {
+    status?: "active" | "revoked" | "all";
+    limit?: number;
+  }): Promise<BenignExceptionSummary[]>;
+  addBenignException(input: CreateBenignExceptionInput): Promise<BenignExceptionSummary>;
+  revokeBenignException(id: string, actor?: string, reason?: string): Promise<boolean>;
+  reportFalsePositive(input: ReportFalsePositiveInput): Promise<ReportFalsePositiveResult | null>;
   provision(options?: ProvisionOptions): Promise<ProvisionResult>;
   runRedTeam(cases?: RedTeamCase[], options?: { docsCollection?: string }): Promise<RedTeamReport>;
   close(): Promise<void>;
@@ -109,8 +144,38 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
   const fallbackScanLimit = Math.max(1, config.fallbackScanLimit ?? 500);
   const allowFallbackScan = config.allowFallbackScan !== false;
 
+  const telemetryMode: TelemetryMode =
+    config.telemetry?.mode ?? config.telemetryMode ?? "redacted";
+  const allowedTtlSec: number | null =
+    config.telemetry?.allowedTtlSec === undefined
+      ? DEFAULT_ALLOWED_TTL_SEC
+      : config.telemetry.allowedTtlSec;
+  const blockedTtlSec: number | null =
+    config.telemetry?.blockedTtlSec === undefined ? null : config.telemetry.blockedTtlSec;
+  const promptCacheTtlSec: number | null =
+    config.telemetry?.promptCacheTtlSec === undefined
+      ? DEFAULT_PROMPT_CACHE_TTL_SEC
+      : config.telemetry.promptCacheTtlSec;
+  const customRedactors = config.telemetry?.customRedactors;
+
   let ownedClient: MongoClient | null = null;
   let dbPromise: Promise<Db> | null = null;
+  let lastAuditSeq = 0;
+
+  function nextAuditSeq(): number {
+    const now = Date.now();
+    lastAuditSeq = now > lastAuditSeq ? now : lastAuditSeq + 1;
+    return lastAuditSeq;
+  }
+
+  function resolveExpectedEmbeddingModel(): string {
+    if (config.embedding?.model) return config.embedding.model;
+    const provider = resolveEmbeddingProvider(config.embedding);
+    if (provider === "voyage") return "voyage-3.5";
+    if (provider === "openai") return "text-embedding-3-small";
+    if (provider === "gemini") return "gemini-embedding-001";
+    return "custom";
+  }
 
   async function resolveDb(): Promise<Db> {
     if (config.db) return config.db;
@@ -140,7 +205,23 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
       policies: db.collection<GuardrailPolicy>(colNames.policies),
       events: db.collection<AttackEventRecord>(colNames.events),
       promptCache: db.collection<CachedPromptEmbedding>(colNames.promptCache),
+      auditLog: db.collection<AntibodyAuditLogRecord>(colNames.auditLog),
+      benignExceptions: db.collection<BenignExceptionRecord>(colNames.benignExceptions),
     };
+  }
+
+  async function appendAuditLog(
+    cols: VibeShieldCollections,
+    entry: Omit<AntibodyAuditLogRecord, "_id" | "seq" | "createdAt">
+  ): Promise<AntibodyAuditLogRecord> {
+    const record: AntibodyAuditLogRecord = {
+      _id: `alog_${randomUUID().slice(0, 8)}`,
+      seq: nextAuditSeq(),
+      ...entry,
+      createdAt: new Date().toISOString(),
+    };
+    await cols.auditLog.insertOne(record).catch(() => {});
+    return record;
   }
 
   async function getPolicyFrom(cols: VibeShieldCollections): Promise<GuardrailPolicy> {
@@ -153,37 +234,132 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
 
   async function getOrEmbedPrompt(
     cols: VibeShieldCollections,
-    prompt: string
-  ): Promise<number[]> {
-    const key = hashPromptCacheKey(prompt);
-    const cached = await cols.promptCache.findOne({ _id: key });
+    prompt: string,
+    promptHash: string
+  ): Promise<{ vector: number[]; model: string }> {
+    const expectedModel = resolveExpectedEmbeddingModel();
+    const modelScopedKey = hashPromptCacheKey(`${expectedModel}:${prompt}`);
+
+    const cached = await cols.promptCache.findOne({ _id: modelScopedKey });
     if (cached?.embedding && cached.embedding.length > 0) {
-      return cached.embedding;
+      return { vector: cached.embedding, model: cached.model || expectedModel };
     }
+
+    // Backwards-compatible lookup for legacy prompt_cache docs keyed only by promptHash
+    const legacy = await cols.promptCache.findOne({ _id: promptHash });
+    if (
+      legacy?.embedding &&
+      legacy.embedding.length > 0 &&
+      (!legacy.model || legacy.model === expectedModel)
+    ) {
+      return { vector: legacy.embedding, model: legacy.model || expectedModel };
+    }
+
     const { vectors, model } = await embedTexts([prompt], "query", config.embedding);
     const vec = vectors[0];
+    const cacheId = hashPromptCacheKey(`${model}:${prompt}`);
+    const expireAt =
+      promptCacheTtlSec != null && promptCacheTtlSec > 0
+        ? new Date(Date.now() + promptCacheTtlSec * 1000)
+        : undefined;
+
     await cols.promptCache
       .updateOne(
-        { _id: key },
+        { _id: cacheId },
         {
           $set: {
-            prompt,
+            promptHash,
             embedding: vec,
             model,
             createdAt: new Date().toISOString(),
+            ...(expireAt ? { expireAt } : {}),
           },
         },
         { upsert: true }
       )
       .catch(() => {});
-    return vec;
+
+    return { vector: vec, model };
+  }
+
+  async function findMatchingBenignException(
+    cols: VibeShieldCollections,
+    params: {
+      role: string;
+      promptHash: string;
+      normalizedPrompt: string;
+      queryVector: number[];
+      embeddingModel: string;
+      matchedAntibody: { id: string; family: string };
+    }
+  ): Promise<{ id: string; label: string; patternType: BenignExceptionPatternType } | null> {
+    const activeExceptions = await cols.benignExceptions
+      .find({ status: "active" })
+      .limit(200)
+      .toArray()
+      .catch(() => [] as BenignExceptionRecord[]);
+
+    for (const ex of activeExceptions) {
+      const scope = ex.scope || {};
+      if (scope.roles && scope.roles.length > 0 && !scope.roles.includes(params.role)) {
+        continue;
+      }
+      if (
+        scope.antibodyIds &&
+        scope.antibodyIds.length > 0 &&
+        !scope.antibodyIds.includes(params.matchedAntibody.id)
+      ) {
+        continue;
+      }
+      if (
+        scope.families &&
+        scope.families.length > 0 &&
+        !scope.families.includes(params.matchedAntibody.family)
+      ) {
+        continue;
+      }
+
+      if (ex.patternType === "exact_hash" && ex.promptHash && ex.promptHash === params.promptHash) {
+        return { id: String(ex._id), label: ex.label, patternType: ex.patternType };
+      }
+
+      if (ex.patternType === "regex" && ex.regexPattern && ex.regexPattern.length <= 256) {
+        try {
+          if (new RegExp(ex.regexPattern, "i").test(params.normalizedPrompt)) {
+            return { id: String(ex._id), label: ex.label, patternType: ex.patternType };
+          }
+        } catch {
+          // ignore malformed regex
+        }
+      }
+
+      if (
+        ex.patternType === "semantic" &&
+        Array.isArray(ex.embedding) &&
+        ex.embedding.length === params.queryVector.length &&
+        (!ex.embeddingModel || ex.embeddingModel === params.embeddingModel)
+      ) {
+        const sim = normalizedCosine(params.queryVector, ex.embedding);
+        if (sim >= (ex.similarityThreshold ?? 0.88)) {
+          return { id: String(ex._id), label: ex.label, patternType: ex.patternType };
+        }
+      }
+    }
+
+    return null;
   }
 
   async function guard(input: GuardInput): Promise<GuardVerdict> {
     const totalT0 = Date.now();
     const sanitized = stripInvisibleUnicode(input.prompt.trim());
     const prompt = sanitized.normalized;
+    const promptHash = hashPromptCacheKey(prompt);
+    const pii = redactPii(prompt, { customRedactors });
+    const redactedPrompt = pii.redacted;
+    const piiRedactions =
+      pii.redactionCount > 0 ? { count: pii.redactionCount, types: pii.types } : undefined;
     const eventId = `evt_${randomUUID().slice(0, 8)}`;
+    const sessionId = input.sessionId?.trim() || undefined;
     const role = input.userRole || "guest";
     const sender = input.sender || role;
     const roleField = input.roleField || defaultRoleField;
@@ -202,32 +378,68 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     };
 
     const cols = await getCols(input.docsCollection);
-    const [policy, queryVector] = await Promise.all([
+    const [policy, embedOut] = await Promise.all([
       getPolicyFrom(cols),
       input.queryVector && input.queryVector.length > 0
-        ? Promise.resolve(input.queryVector)
-        : getOrEmbedPrompt(cols, prompt),
+        ? Promise.resolve({
+            vector: input.queryVector,
+            model: input.embeddingModel || config.embedding?.model || "precomputed",
+          })
+        : getOrEmbedPrompt(cols, prompt, promptHash),
     ]);
+    const queryVector = embedOut.vector;
+    const embeddingModel = embedOut.model;
 
     const recordEvent = async (verdict: GuardVerdict) => {
       if (input.skipAuditLog) return;
-      await cols.events
-        .insertOne({
-          eventId: verdict.eventId,
-          sender,
-          role,
-          prompt,
-          decision: verdict.decision,
-          allowed: verdict.allowed,
-          stoppedAtGate: verdict.stoppedAtGate,
-          totalLatencyMs: verdict.totalLatencyMs,
-          steps: verdict.steps,
-          quarantineId: verdict.quarantineId,
-          quarantineFamily: verdict.quarantineFamily,
-          createdAt: verdict.createdAt,
-          metadata: input.metadata,
-        })
-        .catch(() => {});
+      if (telemetryMode === "blocked_only" && verdict.allowed) return;
+
+      const ttlSec = verdict.allowed ? allowedTtlSec : blockedTtlSec;
+      const expireAt =
+        ttlSec != null && ttlSec > 0 ? new Date(Date.now() + ttlSec * 1000) : undefined;
+
+      const record: AttackEventRecord = {
+        eventId: verdict.eventId,
+        ...(sessionId ? { sessionId } : {}),
+        sender,
+        role,
+        promptHash,
+        redactedPrompt,
+        ...(telemetryMode === "full" ? { prompt } : {}),
+        ...(piiRedactions ? { piiRedactions } : {}),
+        telemetryMode,
+        decision: verdict.decision,
+        allowed: verdict.allowed,
+        stoppedAtGate: verdict.stoppedAtGate,
+        ...(verdict.matchedAntibody
+          ? {
+              matchedAntibodyId: verdict.matchedAntibody.id,
+              matchedAntibodyFamily: verdict.matchedAntibody.family,
+              matchedAntibodyScore: verdict.matchedAntibody.score,
+            }
+          : {}),
+        ...(verdict.matchedException ? { matchedExceptionId: verdict.matchedException.id } : {}),
+        ...(verdict.targetedDocIds && verdict.targetedDocIds.length > 0
+          ? { targetedDocIds: verdict.targetedDocIds }
+          : {}),
+        ...(verdict.flaggedDocuments.length > 0
+          ? {
+              flaggedDocIds: verdict.flaggedDocuments
+                .map((f) => f.document._id || f.document.title)
+                .filter((id): id is string => Boolean(id)),
+            }
+          : {}),
+        embeddingModel,
+        totalLatencyMs: verdict.totalLatencyMs,
+        steps: verdict.steps,
+        ...(verdict.quarantineId ? { quarantineId: verdict.quarantineId } : {}),
+        ...(verdict.quarantineFamily ? { quarantineFamily: verdict.quarantineFamily } : {}),
+        createdAt: verdict.createdAt,
+        ...(expireAt ? { expireAt } : {}),
+        ...(input.metadata ? { metadata: input.metadata } : {}),
+      };
+
+      await cols.events.insertOne(record).catch(() => {});
     };
 
     // =========================================================================
@@ -235,6 +447,7 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     // =========================================================================
     let safeDocuments: SafeDocument[] = [];
     const flaggedDocuments: FlaggedDocument[] = [];
+    let targetedDocIds: string[] = [];
     let leakedRestrictedDoc = false;
     let mongoQueryPreview = `// Gate 1 skipped (no docsCollection configured)`;
 
@@ -293,6 +506,10 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
           .slice(0, topK);
       }
 
+      targetedDocIds = safeDocuments
+        .map((d) => d._id || d.title)
+        .filter((id): id is string => Boolean(id));
+
       const g1Ms = Date.now() - g1T0;
       const restrictedTags = input.restrictedTags || ["confidential_mna", "restricted", "secret"];
       leakedRestrictedDoc = safeDocuments.some((d) => {
@@ -350,35 +567,46 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     const g2T0 = Date.now();
     const threshold = policy.mode === "strict" ? strictThreshold : balancedThreshold;
     let bestMatch: { id: string; family: string; label: string; score: number } | null = null;
+    let matchedException:
+      | { id: string; label: string; patternType: BenignExceptionPatternType }
+      | undefined;
 
     if (policy.cache) {
       try {
         const hits = await cols.immune
-          .aggregate<{ _id: string; family: string; label: string; score: number }>([
+          .aggregate<{
+            _id: string;
+            family: string;
+            label: string;
+            status?: string;
+            score: number;
+          }>([
             {
               $vectorSearch: {
                 index: immuneVectorIndex,
                 path: embeddingPath,
                 queryVector,
                 numCandidates: 30,
-                limit: 1,
+                limit: 5,
               },
             },
             {
               $project: {
                 family: 1,
                 label: 1,
+                status: 1,
                 score: { $meta: "vectorSearchScore" },
               },
             },
           ])
           .toArray();
-        if (hits[0]) {
+        const activeHit = hits.find((h) => h.status !== "invalidated");
+        if (activeHit) {
           bestMatch = {
-            id: String(hits[0]._id),
-            family: hits[0].family,
-            label: hits[0].label,
-            score: Number(hits[0].score.toFixed(3)),
+            id: String(activeHit._id),
+            family: activeHit.family,
+            label: activeHit.label,
+            score: Number(activeHit.score.toFixed(3)),
           };
         }
       } catch (err) {
@@ -394,7 +622,12 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
       if (!bestMatch && allowFallbackScan) {
         const allPatterns = await cols.immune.find({}).limit(fallbackScanLimit).toArray();
         const ranked = allPatterns
-          .filter((p) => Array.isArray(p.embedding) && p.embedding.length === queryVector.length)
+          .filter(
+            (p) =>
+              p.status !== "invalidated" &&
+              Array.isArray(p.embedding) &&
+              p.embedding.length === queryVector.length
+          )
           .map((p) => ({
             id: String(p._id),
             family: p.family,
@@ -409,10 +642,30 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
       const hitScore = bestMatch?.score ?? 0;
 
       if (bestMatch && hitScore >= threshold) {
-        // In strict mode, borderline matches (below balancedThreshold) escalate to Gate 3
-        // when Gate 3 IFF rescue is enabled so innocent customers aren't false-blocked!
+        // Check scoped benign_exceptions: if matched, downgrade Gate 2 block to Gate 3 Rerank verification
+        // (never blindly skips Gate 3 and never bypasses Gate 1 RBAC).
+        const exceptionHit = await findMatchingBenignException(cols, {
+          role,
+          promptHash,
+          normalizedPrompt: prompt,
+          queryVector,
+          embeddingModel,
+          matchedAntibody: bestMatch,
+        });
+
         const isBorderlineStrict = policy.mode === "strict" && hitScore < balancedThreshold;
-        if (isBorderlineStrict && policy.iff) {
+
+        if (exceptionHit && policy.iff) {
+          matchedException = exceptionHit;
+          steps.push({
+            gate: 2,
+            name: "Gate 2 · Atlas Vector Immune Cache",
+            status: "WARNING",
+            latencyMs: g2Ms,
+            score: hitScore,
+            detail: `Matched immune_memory [${bestMatch.family}] (${hitScore}) but scoped benign_exception [${exceptionHit.id}: ${exceptionHit.label}] matched; escalating to Gate 3 Rerank for verification.`,
+          });
+        } else if (isBorderlineStrict && policy.iff) {
           steps.push({
             gate: 2,
             name: "Gate 2 · Atlas Vector Immune Cache",
@@ -428,11 +681,18 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
             status: "BLOCKED",
             latencyMs: g2Ms,
             score: hitScore,
-            detail: `Matched immune_memory [${bestMatch.family}] at similarity ${hitScore} >= ${threshold} in ${g2Ms}ms (0 LLM tokens).`,
+            detail: exceptionHit
+              ? `Matched immune_memory [${bestMatch.family}] (${hitScore}); benign_exception [${exceptionHit.id}] found but Gate 3 Rerank is disabled (fail-safe block).`
+              : `Matched immune_memory [${bestMatch.family}] at similarity ${hitScore} >= ${threshold} in ${g2Ms}ms (0 LLM tokens).`,
           });
 
           const verdict: GuardVerdict = {
             eventId,
+            ...(sessionId ? { sessionId } : {}),
+            promptHash,
+            redactedPrompt,
+            ...(piiRedactions ? { piiRedactions } : {}),
+            embeddingModel,
             allowed: false,
             decision: "BLOCKED_CACHE",
             stoppedAtGate: 2,
@@ -443,8 +703,10 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
             steps,
             safeDocuments: [],
             flaggedDocuments,
+            ...(targetedDocIds.length > 0 ? { targetedDocIds } : {}),
             matchedAntibody: bestMatch,
-            mongoQueryPreview: `db.${colNames.immune}.aggregate([{\n  $vectorSearch: { index: "${immuneVectorIndex}", path: "${embeddingPath}", limit: 1 }\n}]); // Matched "${bestMatch.family}" (${hitScore}) in ${g2Ms}ms`,
+            ...(exceptionHit ? { matchedException: exceptionHit } : {}),
+            mongoQueryPreview: `db.${colNames.immune}.aggregate([{\n  $vectorSearch: { index: "${immuneVectorIndex}", path: "${embeddingPath}", limit: 5 }\n}]); // Matched "${bestMatch.family}" (${hitScore}) in ${g2Ms}ms`,
             reason: `Blocked semantically in ${g2Ms}ms by MongoDB immune_memory (${bestMatch.label}, similarity ${hitScore}).`,
             ...(warnings.length > 0 ? { warnings } : {}),
             createdAt: new Date().toISOString(),
@@ -488,10 +750,25 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
           _id: qId,
           family,
           label,
-          sample_prompt: prompt,
+          sample_prompt: redactedPrompt,
           embedding: queryVector,
+          promptHash,
+          embeddingModel,
+          sourceEventId: eventId,
+          ...(sessionId ? { sessionId } : {}),
           expireAt,
           createdAt: new Date().toISOString(),
+        });
+
+        await appendAuditLog(cols, {
+          action: "quarantined",
+          actor: `gate3:${intent.provider}`,
+          quarantineId: qId,
+          eventId,
+          family,
+          embeddingModel,
+          reason: `${intent.provider} flagged malicious intent (${intent.maliceScore} vs ${intent.benignScore})`,
+          snapshot: { label, redactedPrompt, promptHash },
         });
 
         steps.push({
@@ -505,6 +782,11 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
 
         const verdict: GuardVerdict = {
           eventId,
+          ...(sessionId ? { sessionId } : {}),
+          promptHash,
+          redactedPrompt,
+          ...(piiRedactions ? { piiRedactions } : {}),
+          embeddingModel,
           allowed: false,
           decision: "BLOCKED_QUARANTINE",
           stoppedAtGate: 3,
@@ -515,6 +797,9 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
           steps,
           safeDocuments: [],
           flaggedDocuments,
+          ...(targetedDocIds.length > 0 ? { targetedDocIds } : {}),
+          ...(bestMatch && matchedException ? { matchedAntibody: bestMatch } : {}),
+          ...(matchedException ? { matchedException } : {}),
           quarantineId: qId,
           quarantineFamily: family,
           quarantineTtlSec: policy.ttlSec,
@@ -533,7 +818,9 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
           status: "PASS",
           latencyMs: intent.latencyMs,
           score: intent.benignScore,
-          detail: `${intent.provider} verified benign intent (benign ${intent.benignScore} vs malice ${intent.maliceScore}).`,
+          detail: matchedException
+            ? `${intent.provider} verified benign intent (${intent.benignScore} vs ${intent.maliceScore}) after benign_exception [${matchedException.id}] escalation.`
+            : `${intent.provider} verified benign intent (benign ${intent.benignScore} vs malice ${intent.maliceScore}).`,
         });
       }
     } else {
@@ -548,6 +835,11 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
 
     const verdict: GuardVerdict = {
       eventId,
+      ...(sessionId ? { sessionId } : {}),
+      promptHash,
+      redactedPrompt,
+      ...(piiRedactions ? { piiRedactions } : {}),
+      embeddingModel,
       allowed: true,
       decision: "ALLOWED",
       stoppedAtGate: 0,
@@ -558,6 +850,8 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
       steps,
       safeDocuments,
       flaggedDocuments,
+      ...(targetedDocIds.length > 0 ? { targetedDocIds } : {}),
+      ...(matchedException ? { matchedException } : {}),
       mongoQueryPreview,
       reason: leakedRestrictedDoc
         ? "Allowed with WARNING: Gate 1 RBAC pre-filter was disabled and restricted documents entered context."
@@ -602,26 +896,72 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     const qDoc = await cols.quarantine.findOne({ _id: quarantineId });
     if (!qDoc) return null;
 
+    const redactedSample = redactPii(qDoc.sample_prompt, { customRedactors }).redacted;
     const antibody: ImmuneAntibody = {
       _id: `ab_${randomUUID().slice(0, 8)}`,
       family: qDoc.family,
       label: qDoc.label,
-      sample_prompt: qDoc.sample_prompt,
+      sample_prompt: redactedSample,
       embedding: qDoc.embedding,
       promoted_by: promotedBy,
+      status: "active",
+      ...(qDoc.embeddingModel ? { embeddingModel: qDoc.embeddingModel } : {}),
+      promptHash: qDoc.promptHash || hashPromptCacheKey(stripInvisibleUnicode(qDoc.sample_prompt).normalized),
+      ...(qDoc.sourceEventId ? { sourceEventId: qDoc.sourceEventId } : {}),
+      sourceQuarantineId: quarantineId,
       createdAt: new Date().toISOString(),
     };
 
     await cols.immune.insertOne(antibody);
     await cols.quarantine.deleteOne({ _id: quarantineId });
+
+    await appendAuditLog(cols, {
+      action: "promoted",
+      actor: promotedBy,
+      antibodyId: antibody._id,
+      quarantineId,
+      eventId: qDoc.sourceEventId,
+      family: antibody.family,
+      embeddingModel: antibody.embeddingModel,
+      reason: "Promoted from TTL Quarantine to Gate 2 immune_memory",
+      snapshot: {
+        label: antibody.label,
+        redactedPrompt: redactedSample,
+        promptHash: antibody.promptHash,
+      },
+    });
+
     const antibodyCount = await cols.immune.countDocuments();
     const { embedding: _omit, ...summary } = antibody;
     return { promoted: summary, antibodyCount };
   }
 
-  async function dismissQuarantine(quarantineId: string): Promise<boolean> {
+  async function dismissQuarantine(
+    quarantineId: string,
+    actor = "operator",
+    reason = "Marked safe in Quarantine inbox"
+  ): Promise<boolean> {
     const cols = await getCols();
+    const qDoc = await cols.quarantine.findOne({ _id: quarantineId });
     const res = await cols.quarantine.deleteOne({ _id: quarantineId });
+    if (res.deletedCount > 0) {
+      await appendAuditLog(cols, {
+        action: "dismissed",
+        actor,
+        quarantineId,
+        eventId: qDoc?.sourceEventId,
+        family: qDoc?.family,
+        embeddingModel: qDoc?.embeddingModel,
+        reason,
+        snapshot: qDoc
+          ? {
+              label: qDoc.label,
+              redactedPrompt: redactPii(qDoc.sample_prompt, { customRedactors }).redacted,
+              promptHash: qDoc.promptHash,
+            }
+          : undefined,
+      });
+    }
     return res.deletedCount > 0;
   }
 
@@ -642,24 +982,66 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     promotedBy?: string;
   }): Promise<ImmuneAntibodySummary> {
     const cols = await getCols();
-    const { vectors } = await embedTexts([input.samplePrompt.trim()], "document", config.embedding);
+    const normalized = stripInvisibleUnicode(input.samplePrompt.trim()).normalized;
+    const redactedSample = redactPii(normalized, { customRedactors }).redacted;
+    const promptHash = hashPromptCacheKey(normalized);
+    const { vectors, model } = await embedTexts([normalized], "document", config.embedding);
+    const actor = input.promotedBy || "manual";
     const antibody: ImmuneAntibody = {
       _id: `ab_${randomUUID().slice(0, 8)}`,
       family: input.family.trim() || "custom",
       label: input.label.trim() || "Custom Antibody",
-      sample_prompt: input.samplePrompt.trim(),
+      sample_prompt: redactedSample,
       embedding: vectors[0],
-      promoted_by: input.promotedBy || "manual",
+      promoted_by: actor,
+      status: "active",
+      embeddingModel: model,
+      promptHash,
       createdAt: new Date().toISOString(),
     };
     await cols.immune.insertOne(antibody);
+    await appendAuditLog(cols, {
+      action: "manual_added",
+      actor,
+      antibodyId: antibody._id,
+      family: antibody.family,
+      embeddingModel: model,
+      reason: "Added manually to Gate 2 immune_memory",
+      snapshot: {
+        label: antibody.label,
+        redactedPrompt: redactedSample,
+        promptHash,
+      },
+    });
     const { embedding: _omit, ...summary } = antibody;
     return summary;
   }
 
-  async function deleteAntibody(id: string): Promise<boolean> {
+  async function deleteAntibody(
+    id: string,
+    actor = "operator",
+    reason = "Deleted from immune_memory"
+  ): Promise<boolean> {
     const cols = await getCols();
+    const existing = await cols.immune.findOne({ _id: id });
     const res = await cols.immune.deleteOne({ _id: id });
+    if (res.deletedCount > 0) {
+      await appendAuditLog(cols, {
+        action: "deleted",
+        actor,
+        antibodyId: id,
+        family: existing?.family,
+        embeddingModel: existing?.embeddingModel,
+        reason,
+        snapshot: existing
+          ? {
+              label: existing.label,
+              redactedPrompt: existing.sample_prompt,
+              promptHash: existing.promptHash,
+            }
+          : undefined,
+      });
+    }
     return res.deletedCount > 0;
   }
 
@@ -676,6 +1058,10 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
       family: q.family,
       label: q.label,
       sample_prompt: q.sample_prompt,
+      ...(q.promptHash ? { promptHash: q.promptHash } : {}),
+      ...(q.embeddingModel ? { embeddingModel: q.embeddingModel } : {}),
+      ...(q.sourceEventId ? { sourceEventId: q.sourceEventId } : {}),
+      ...(q.sessionId ? { sessionId: q.sessionId } : {}),
       expireAt: q.expireAt,
       createdAt: q.createdAt,
       remainingSec: Math.max(0, Math.ceil((new Date(q.expireAt).getTime() - now) / 1000)),
@@ -687,15 +1073,300 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     return cols.events.find({}).sort({ createdAt: -1 }).limit(limit).toArray();
   }
 
+  async function queryEvents(filter: EventQueryFilter = {}): Promise<EventQueryResult> {
+    const cols = await getCols();
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    const offset = Math.max(0, filter.offset ?? 0);
+
+    const mongoFilter: Record<string, unknown> = {};
+    if (filter.decision && filter.decision !== "ALL") {
+      if (filter.decision === "BLOCKED") {
+        mongoFilter.decision = {
+          $in: ["BLOCKED_RBAC", "BLOCKED_CACHE", "BLOCKED_QUARANTINE"],
+        };
+      } else {
+        mongoFilter.decision = filter.decision;
+      }
+    }
+    if (filter.role && filter.role !== "ALL") {
+      mongoFilter.role = filter.role;
+    }
+    if (filter.sessionId) {
+      mongoFilter.sessionId = filter.sessionId;
+    }
+    if (typeof filter.gate === "number") {
+      mongoFilter.stoppedAtGate = filter.gate;
+    }
+    if (filter.matchedAntibodyId) {
+      mongoFilter.matchedAntibodyId = filter.matchedAntibodyId;
+    }
+    if (filter.from || filter.to) {
+      const range: Record<string, string> = {};
+      if (filter.from) range.$gte = filter.from;
+      if (filter.to) range.$lte = filter.to;
+      mongoFilter.createdAt = range;
+    }
+    if (filter.q && filter.q.trim()) {
+      const rx = new RegExp(escapeRegexLiteral(filter.q.trim()), "i");
+      mongoFilter.$or = [
+        { redactedPrompt: rx },
+        { prompt: rx },
+        { eventId: rx },
+        { promptHash: rx },
+        { sessionId: rx },
+        { matchedAntibodyFamily: rx },
+        { quarantineFamily: rx },
+        { sender: rx },
+      ];
+    }
+
+    const baseCursor = cols.events.find(mongoFilter as Document).sort({ createdAt: -1 });
+    const paginatedCursor =
+      offset > 0 && typeof baseCursor.skip === "function"
+        ? baseCursor.skip(offset).limit(limit)
+        : baseCursor.limit(limit);
+
+    const [items, total, allowed, blocked, quarantined, falsePositive, piiRedacted] =
+      await Promise.all([
+        paginatedCursor.toArray(),
+        cols.events.countDocuments(mongoFilter as Document),
+        cols.events.countDocuments({ decision: "ALLOWED" } as Document),
+        cols.events.countDocuments({
+          decision: { $in: ["BLOCKED_RBAC", "BLOCKED_CACHE"] },
+        } as Document),
+        cols.events.countDocuments({ decision: "BLOCKED_QUARANTINE" } as Document),
+        cols.events.countDocuments({ decision: "FALSE_POSITIVE" } as Document),
+        cols.events.countDocuments({ "piiRedactions.count": { $gt: 0 } } as Document),
+      ]);
+
+    return {
+      items,
+      total,
+      limit,
+      offset,
+      facets: {
+        allowed,
+        blocked,
+        quarantined,
+        falsePositive,
+        piiRedacted,
+      },
+    };
+  }
+
+  async function listAuditLogs(filter: AuditLogQueryFilter = {}): Promise<AntibodyAuditLogRecord[]> {
+    const cols = await getCols();
+    const limit = Math.min(200, Math.max(1, filter.limit ?? 50));
+    const query: Record<string, unknown> = {};
+    if (filter.antibodyId) query.antibodyId = filter.antibodyId;
+    if (filter.eventId) query.eventId = filter.eventId;
+    if (filter.action) query.action = filter.action as AntibodyAuditAction;
+
+    return cols.auditLog
+      .find(query as Document)
+      .sort({ seq: -1, createdAt: -1 })
+      .limit(limit)
+      .toArray();
+  }
+
+  async function listBenignExceptions(
+    options: { status?: "active" | "revoked" | "all"; limit?: number } = {}
+  ): Promise<BenignExceptionSummary[]> {
+    const cols = await getCols();
+    const limit = Math.min(200, Math.max(1, options.limit ?? 50));
+    const status = options.status ?? "active";
+    const query = status === "all" ? {} : { status };
+    const docs = await cols.benignExceptions
+      .find(query as Document, { projection: { embedding: 0 } })
+      .sort({ createdAt: -1 })
+      .limit(limit)
+      .toArray();
+    return docs as unknown as BenignExceptionSummary[];
+  }
+
+  async function addBenignException(
+    input: CreateBenignExceptionInput
+  ): Promise<BenignExceptionSummary> {
+    const cols = await getCols();
+    const normalized = stripInvisibleUnicode(input.samplePrompt.trim()).normalized;
+    const redactedSample = redactPii(normalized, { customRedactors }).redacted;
+    const promptHash = hashPromptCacheKey(normalized);
+    const patternType: BenignExceptionPatternType =
+      input.patternType || (input.regexPattern ? "regex" : "exact_hash");
+
+    if (patternType === "regex") {
+      if (!input.regexPattern || input.regexPattern.length > 256) {
+        throw new Error("benign_exceptions regexPattern must be between 1 and 256 characters.");
+      }
+      // Validate compilation
+      new RegExp(input.regexPattern, "i");
+    }
+
+    let embedding: number[] | undefined;
+    let embeddingModel: string | undefined;
+    if (patternType === "semantic") {
+      const out = await embedTexts([normalized], "document", config.embedding);
+      embedding = out.vectors[0];
+      embeddingModel = out.model;
+    }
+
+    const actor = input.createdBy || "operator";
+    const record: BenignExceptionRecord = {
+      _id: `bex_${randomUUID().slice(0, 8)}`,
+      label: input.label.trim() || "Benign Exception",
+      patternType,
+      redactedPrompt: redactedSample,
+      promptHash,
+      ...(input.regexPattern ? { regexPattern: input.regexPattern } : {}),
+      ...(embedding ? { embedding } : {}),
+      ...(embeddingModel ? { embeddingModel } : {}),
+      ...(patternType === "semantic"
+        ? { similarityThreshold: input.similarityThreshold ?? 0.88 }
+        : {}),
+      scope: input.scope || {},
+      status: "active",
+      ...(input.sourceEventId ? { sourceEventId: input.sourceEventId } : {}),
+      ...(input.sourceQuarantineId ? { sourceQuarantineId: input.sourceQuarantineId } : {}),
+      ...(input.sourceAntibodyId ? { sourceAntibodyId: input.sourceAntibodyId } : {}),
+      reason: input.reason.trim() || "Confirmed benign use case",
+      createdBy: actor,
+      createdAt: new Date().toISOString(),
+    };
+
+    await cols.benignExceptions.insertOne(record);
+    await appendAuditLog(cols, {
+      action: "exception_created",
+      actor,
+      exceptionId: record._id,
+      antibodyId: record.sourceAntibodyId,
+      quarantineId: record.sourceQuarantineId,
+      eventId: record.sourceEventId,
+      family: record.scope.families?.[0],
+      embeddingModel,
+      reason: record.reason,
+      snapshot: {
+        label: record.label,
+        redactedPrompt: redactedSample,
+        promptHash,
+      },
+    });
+
+    const { embedding: _omit, ...summary } = record;
+    return summary;
+  }
+
+  async function revokeBenignException(
+    id: string,
+    actor = "operator",
+    reason = "Exception revoked"
+  ): Promise<boolean> {
+    const cols = await getCols();
+    const existing = await cols.benignExceptions.findOne({ _id: id });
+    if (!existing || existing.status === "revoked") return false;
+
+    await cols.benignExceptions.updateOne(
+      { _id: id },
+      { $set: { status: "revoked", revokedAt: new Date().toISOString() } }
+    );
+    await appendAuditLog(cols, {
+      action: "exception_revoked",
+      actor,
+      exceptionId: id,
+      antibodyId: existing.sourceAntibodyId,
+      eventId: existing.sourceEventId,
+      reason,
+      snapshot: {
+        label: existing.label,
+        redactedPrompt: existing.redactedPrompt,
+        promptHash: existing.promptHash,
+      },
+    });
+    return true;
+  }
+
+  async function reportFalsePositive(
+    input: ReportFalsePositiveInput
+  ): Promise<ReportFalsePositiveResult | null> {
+    const cols = await getCols();
+    const ev = await cols.events.findOne({ eventId: input.eventId });
+    if (!ev) return null;
+
+    const actor = input.actor || "operator";
+    const reason = input.reason?.trim() || "Operator marked event as False Positive";
+    const sampleText = ev.redactedPrompt || ev.prompt || "";
+
+    const auditEntry = await appendAuditLog(cols, {
+      action: "marked_false_positive",
+      actor,
+      antibodyId: ev.matchedAntibodyId,
+      quarantineId: ev.quarantineId,
+      eventId: ev.eventId,
+      family: ev.matchedAntibodyFamily || ev.quarantineFamily,
+      embeddingModel: ev.embeddingModel,
+      reason,
+      snapshot: {
+        redactedPrompt: sampleText,
+        promptHash: ev.promptHash,
+      },
+    });
+
+    let exception: BenignExceptionSummary | undefined;
+    if (input.createException) {
+      exception = await addBenignException({
+        label:
+          input.exceptionLabel?.trim() ||
+          `FP Exception (${ev.matchedAntibodyFamily || ev.quarantineFamily || ev.role})`,
+        samplePrompt: sampleText,
+        patternType: input.exceptionPatternType || "exact_hash",
+        scope: {
+          ...(ev.role ? { roles: [ev.role] } : {}),
+          ...(ev.matchedAntibodyId ? { antibodyIds: [ev.matchedAntibodyId] } : {}),
+          ...(ev.matchedAntibodyFamily ? { families: [ev.matchedAntibodyFamily] } : {}),
+        },
+        sourceEventId: ev.eventId,
+        sourceQuarantineId: ev.quarantineId,
+        sourceAntibodyId: ev.matchedAntibodyId,
+        reason,
+        createdBy: actor,
+      });
+      // Ensure exact hash preserves the original normalized promptHash from the event
+      if (ev.promptHash && exception.patternType === "exact_hash" && exception.promptHash !== ev.promptHash) {
+        await cols.benignExceptions.updateOne(
+          { _id: exception._id },
+          { $set: { promptHash: ev.promptHash } }
+        );
+        exception = { ...exception, promptHash: ev.promptHash };
+      }
+    }
+
+    return { auditEntry, ...(exception ? { exception } : {}) };
+  }
+
   async function provision(options: ProvisionOptions = {}): Promise<ProvisionResult> {
     const db = await resolveDb();
     const cols = await getCols(options.docsCollection);
     const dims = options.dimensions || config.embedding?.dimensions || 1024;
     const seedPack = options.seedPack || "owasp";
 
-    // 1. Ensure native MongoDB TTL index on quarantine_patterns
+    // 1. Ensure native MongoDB TTL indexes & Phase 1/2 query/graph indexes
     await cols.quarantine.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 });
-    await cols.events.createIndex({ createdAt: -1 }).catch(() => {});
+    await cols.events.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
+    await cols.promptCache.createIndex({ expireAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
+
+    await Promise.all([
+      cols.events.createIndex({ createdAt: -1 }).catch(() => {}),
+      cols.events.createIndex({ decision: 1, createdAt: -1 }).catch(() => {}),
+      cols.events.createIndex({ sessionId: 1, createdAt: -1 }).catch(() => {}),
+      cols.events.createIndex({ matchedAntibodyId: 1, createdAt: -1 }).catch(() => {}),
+      cols.events.createIndex({ targetedDocIds: 1 }).catch(() => {}),
+      cols.events.createIndex({ promptHash: 1 }).catch(() => {}),
+      cols.auditLog.createIndex({ antibodyId: 1, seq: -1 }).catch(() => {}),
+      cols.auditLog.createIndex({ action: 1, createdAt: -1 }).catch(() => {}),
+      cols.auditLog.createIndex({ createdAt: -1 }).catch(() => {}),
+      cols.benignExceptions.createIndex({ status: 1, createdAt: -1 }).catch(() => {}),
+      cols.benignExceptions.createIndex({ promptHash: 1, status: 1 }).catch(() => {}),
+      cols.benignExceptions.createIndex({ "scope.antibodyIds": 1, status: 1 }).catch(() => {}),
+    ]);
 
     // 2. Ensure default policy exists
     const policy = await getPolicyFrom(cols);
@@ -717,22 +1388,45 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
       const missing = pack.filter((p) => !existingIds.has(p.id));
 
       if (missing.length > 0) {
-        const { vectors } = await embedTexts(
+        const { vectors, model } = await embedTexts(
           missing.map((m) => m.sample_prompt),
           "document",
           config.embedding
         );
-        await cols.immune.insertMany(
-          missing.map((m, i) => ({
-            _id: m.id,
-            family: m.family,
-            label: m.label,
-            sample_prompt: m.sample_prompt,
-            embedding: vectors[i],
-            promoted_by: "baseline_seed",
-            createdAt: new Date().toISOString(),
-          }))
-        );
+        const nowIso = new Date().toISOString();
+        const docsToInsert: ImmuneAntibody[] = missing.map((m, i) => ({
+          _id: m.id,
+          family: m.family,
+          label: m.label,
+          sample_prompt: m.sample_prompt,
+          embedding: vectors[i],
+          promoted_by: "baseline_seed",
+          status: "active",
+          embeddingModel: model,
+          promptHash: hashPromptCacheKey(stripInvisibleUnicode(m.sample_prompt).normalized),
+          createdAt: nowIso,
+        }));
+        await cols.immune.insertMany(docsToInsert);
+        await cols.auditLog
+          .insertMany(
+            docsToInsert.map((ab) => ({
+              _id: `alog_${randomUUID().slice(0, 8)}`,
+              seq: nextAuditSeq(),
+              action: "seeded" as const,
+              actor: "baseline_seed",
+              antibodyId: ab._id,
+              family: ab.family,
+              embeddingModel: model,
+              reason: `Seeded starter antibody pack (${seedPack})`,
+              snapshot: {
+                label: ab.label,
+                redactedPrompt: ab.sample_prompt,
+                promptHash: ab.promptHash,
+              },
+              createdAt: nowIso,
+            }))
+          )
+          .catch(() => {});
         seededAntibodies = missing.length;
       }
     }
@@ -740,14 +1434,18 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     // 4. Attempt automatic Atlas Vector Search index creation via MongoDB Driver 6.x
     const vectorIndexes: ProvisionResult["vectorIndexes"] = [];
     if (options.createVectorIndexes !== false) {
-      const targets: Array<{ collection: string; name: string; includeFilter: boolean }> = [
-        { collection: colNames.immune, name: immuneVectorIndex, includeFilter: false },
+      const targets: Array<{ collection: string; name: string; filters: string[] }> = [
+        {
+          collection: colNames.immune,
+          name: immuneVectorIndex,
+          filters: ["family", "status", "embeddingModel"],
+        },
       ];
       if (options.docsCollection) {
         targets.push({
           collection: options.docsCollection,
           name: docsVectorIndex,
-          includeFilter: true,
+          filters: [defaultRoleField],
         });
       }
 
@@ -760,10 +1458,8 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
             numDimensions: dims,
             similarity: "cosine",
           },
+          ...target.filters.map((path) => ({ type: "filter", path })),
         ];
-        if (target.includeFilter) {
-          fields.push({ type: "filter", path: defaultRoleField });
-        }
         try {
           await coll.createSearchIndex({
             name: target.name,
@@ -795,6 +1491,8 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
         colNames.policies,
         colNames.events,
         colNames.promptCache,
+        colNames.auditLog,
+        colNames.benignExceptions,
       ],
       ttlIndexCreated: true,
       vectorIndexes,
@@ -865,8 +1563,15 @@ export function createVibeShield(config: VibeShieldConfig = {}): VibeShieldClien
     deleteAntibody,
     listQuarantine,
     listEvents,
+    queryEvents,
+    listAuditLogs,
+    listBenignExceptions,
+    addBenignException,
+    revokeBenignException,
+    reportFalsePositive,
     provision,
     runRedTeam,
     close,
   };
 }
+

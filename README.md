@@ -153,23 +153,32 @@ We believe open-source security tools should be explicit about **what is determi
 
 ---
 
+## Privacy-First Prompt History & Defense Knowledge Base (`v1.1.0`)
+
+- **Configurable `telemetryMode` (`"blocked_only" | "redacted" | "full"`, default `"redacted"`):** Automatically masks emails, phone numbers, API keys/JWTs, and database connection URIs via `redactPii()` before persisting events. `prompt_cache` keys embeddings by model-scoped SHA-256 and never stores raw plaintext prompts.
+- **Tiered Native MongoDB TTL (`attack_events.expireAt`):** `ALLOWED` events expire automatically (default 7 days), while `BLOCKED` / `QUARANTINED` / `FALSE_POSITIVE` events omit `expireAt` to persist in your Defense Knowledge Base.
+- **Append-Only Governance (`antibody_audit_log`) & Scoped Exceptions (`benign_exceptions`):** Immutable insert-only trail of every seed, quarantine, promotion, dismissal, false-positive report, and exception rule. Active scoped benign exceptions downgrade Gate 2 antibody matches to Gate 3 Rerank verification (never bypassing Gate 1 deterministic RBAC).
+- **Searchable History in Studio & Playground:** Filter by text, `promptHash`, `sessionId`, decision, role, or gate in both `npx immunogate studio` and the web console (`/?tab=history`).
+
+---
+
 ## Monorepo Structure
 
 ```text
 ├── packages/
 │   └── immunogate/              # Publishable npm package (`immunogate` SDK + CLI + local Studio)
 │       ├── src/
-│       │   ├── shield.ts        # Core 3-gate MongoDB engine, provision() & runRedTeam()
-│       │   ├── sanitize.ts      # Unicode smuggling stripper, chunk scanner & wrapUntrustedContext()
+│       │   ├── shield.ts        # Core 3-gate MongoDB engine, telemetry, audit log, exceptions & provision()
+│       │   ├── sanitize.ts      # Unicode stripper, chunk scanner, wrapUntrustedContext() & redactPii()
 │       │   ├── providers.ts     # Pluggable Voyage AI / OpenAI / Gemini adapters
 │       │   ├── antibodies.ts    # 16 OWASP LLM01 starter antibodies & benchmark suite
 │       │   ├── next.ts          # Fail-closed Next.js App Router `withImmunoGate` middleware
 │       │   ├── cli.ts           # `npx immunogate init | test | status | studio`
-│       │   └── studio-server.ts # Standalone local Developer Studio HTTP server
+│       │   └── studio-server.ts # Standalone local Developer Studio HTTP server (Control Plane + History + Governance)
 │       └── package.json
 ├── examples/
 │   └── nextjs-rag/              # Minimal 5-line Next.js App Router starter
-├── src/                         # Hosted Starship X-Ray Playground & Dual-Mode Studio (Next.js 15)
+├── src/                         # Hosted Starship X-Ray Playground, Prompt History & Studio (Next.js 15)
 ├── atlas-indexes/               # Reference Atlas Vector Search index definitions
 └── .github/workflows/ci.yml     # Automated SDK tests, workspace typecheck & Next.js build
 ```
@@ -178,8 +187,9 @@ We believe open-source security tools should be explicit about **what is determi
 
 ```bash
 npm install
-cp .env.example .env.local       # Add MONGODB_URI + VOYAGE_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY
-npm run test:sdk                 # Run SDK, sanitizer, security & CLI unit + HTTP integration tests (20 tests)
+cp .env.example .env.local       # Optional for UI preview; add MONGODB_URI + VOYAGE_API_KEY + GEMINI_API_KEY for live Atlas mode
+npm run test:sdk                 # Run SDK, PII redaction, telemetry, security & Studio HTTP tests (24 tests)
 npm run typecheck                # Typecheck root app + immunogate package
-npm run dev                      # Start hosted Starship Playground & Studio on http://localhost:3000
+npm run dev                      # Start Starship Playground & Prompt History on http://localhost:3000 (works in Preview Mode even without .env.local!)
 ```
+

@@ -1,5 +1,7 @@
 import { MongoClient, Db, Collection } from "mongodb";
 import type {
+  AuditLogItem,
+  BenignExceptionItem,
   EnterpriseDoc,
   GuardrailPolicy,
   ImmunePattern,
@@ -116,10 +118,12 @@ export async function getDb(): Promise<Db> {
 
 export interface CachedPromptEmbedding {
   _id: string;
-  prompt: string;
+  promptHash?: string;
+  prompt?: string;
   embedding: number[];
   model: string;
   createdAt: string;
+  expireAt?: Date;
 }
 
 export interface VibeShieldCollections {
@@ -129,6 +133,8 @@ export interface VibeShieldCollections {
   policies: Collection<GuardrailPolicy>;
   events: Collection<EvaluationResult>;
   promptCache: Collection<CachedPromptEmbedding>;
+  auditLog: Collection<AuditLogItem>;
+  benignExceptions: Collection<BenignExceptionItem>;
 }
 
 function collectionsFromDb(db: Db): VibeShieldCollections {
@@ -139,6 +145,8 @@ function collectionsFromDb(db: Db): VibeShieldCollections {
     policies: db.collection<GuardrailPolicy>("guardrail_policies"),
     events: db.collection<EvaluationResult>("attack_events"),
     promptCache: db.collection<CachedPromptEmbedding>("prompt_cache"),
+    auditLog: db.collection<AuditLogItem>("antibody_audit_log"),
+    benignExceptions: db.collection<BenignExceptionItem>("benign_exceptions"),
   };
 }
 
